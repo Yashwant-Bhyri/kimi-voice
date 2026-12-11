@@ -198,7 +198,17 @@ class BridgeClient {
   }
 }
 
+/* ---------- interruption ("barge-in") ----------
+ * Grabbing the talk button takes the floor on BOTH phones instantly:
+ * local playback of the other side's translation is cut here, and a
+ * "barge" message tells the other phone to stop playing YOUR translation. */
+function bargeFloor() {
+  if (state.player) state.player.discard();
+  if (state.bridge) state.bridge.send("barge");
+}
+
 function onBridgeMessage(m) {
+  if (m.kind === "barge") { if (state.player) state.player.discard(); return; }
   if (m.kind === "audio" && m.audioB64) {
     state.player.unlock();
     state.player.play(b64decodeToBytes(m.audioB64));
@@ -230,8 +240,10 @@ function startBridge() {
 class PCMPlayer {
   constructor() {
     this.ctx = null;
+    this.gain = null;
     this.nextTime = 0;
     this.supported = true;
+    this.live = new Set(); // scheduled sources — barge-in stops these
   }
   unlock() {
     if (this.ctx) { if (this.ctx.state === "suspended") this.ctx.resume(); return; }
@@ -241,6 +253,8 @@ class PCMPlayer {
       try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); }
       catch (e2) { this.supported = false; return; }
     }
+    this.gain = this.ctx.createGain();
+    this.gain.connect(this.ctx.destination);
     this.nextTime = this.ctx.currentTime + 0.2;
   }
   play(bytes /* Uint8Array of little-endian PCM16, 24kHz */) {
@@ -264,7 +278,9 @@ class PCMPlayer {
     }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.ctx.destination);
+    src.connect(this.gain);
+    src.onended = () => this.live.delete(src);
+    this.live.add(src);
     // Starvation policy: only hard-resync when the queue ran dry by a LOT
     // (>0.35 s). Small jitters keep their scheduled slot so audio never
     // clips or speeds up between chunks.
@@ -273,6 +289,14 @@ class PCMPlayer {
     else if (this.nextTime < this.ctx.currentTime + 0.06) this.nextTime = this.ctx.currentTime + 0.06;
     src.start(this.nextTime);
     this.nextTime += buf.duration;
+  }
+  /* Barge-in: cut everything playing or queued on this phone within one
+   * audio-clock tick — used when the OTHER side grabs the floor. */
+  discard() {
+    if (!this.ctx) return;
+    for (const s of this.live) { try { s.stop(); } catch (e) {} }
+    this.live.clear();
+    this.nextTime = this.ctx.currentTime + 0.1;
   }
   reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.2; }
 }
@@ -1296,6 +1320,7 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
     const down = async (e) => {
       e.preventDefault();
       state.player.unlock();
+      bargeFloor(); // take the floor: cut remote playback here AND on the other phone
       if (session.busy) return;
       const ok = await session.startCapture();
       if (ok) { btn.classList.add("pressed"); hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
@@ -1337,6 +1362,7 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
     const down = async (e) => {
       e.preventDefault();
       session.unlockAudio(); // trusted gesture — unlock <audio> for translated speech
+      bargeFloor(); // take the floor: cut remote playback here AND on the other phone
       session.destroyed = false; // allow reconnect attempts on a new press
       const ok = await session.connect().then(() => session.startCapture()).catch(() => false);
       if (ok) { btn.classList.add("pressed"); hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
@@ -1383,6 +1409,7 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
   const down = async (e) => {
     e.preventDefault();
     state.player.unlock(); // iOS: unlock audio on gesture
+    bargeFloor(); // take the floor: cut remote playback here AND on the other phone
     btn.classList.add("pressed");
     const ok = await ensureSession().then((s) => s.startCapture()).catch(() => false);
     if (!ok) { btn.classList.remove("pressed"); }

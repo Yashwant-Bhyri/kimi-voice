@@ -97,7 +97,7 @@ exports.handler = (req, res) => {
     const room = String(ev.room || "").slice(0, 32);
     const from = String(ev.from || "?").slice(0, 16);
     if (!room) return reply(400, { error: "room required" });
-    if (!["text", "audio", "bye"].includes(ev.kind)) return reply(400, { error: "bad kind" });
+    if (!["text", "audio", "bye", "barge"].includes(ev.kind)) return reply(400, { error: "bad kind" });
     const msg = appendMsg(room, from, ev.kind,
       String(ev.text || "").slice(0, 4000),
       String(ev.audioB64 || "").slice(0, 900000)); // ~675 KB raw audio per chunk cap
