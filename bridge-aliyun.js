@@ -135,20 +135,18 @@ exports.handler = (req, res) => {
   return reply(404, { error: "unknown path" });
 };
 
-/* ---------- local test wrapper: `node bridge-aliyun.js --local 7300` ---------- */
-if (require.main === module && process.argv.includes("--local")) {
-  const port = Number(process.argv[process.argv.indexOf("--local") + 1] || 7300);
+/* ---------- HTTP server (Alibaba FC **Web Function** mode) ----------
+ * Web Functions run `node index.js` and proxy HTTP to the port in the
+ * PORT env var (FC injects it; default 9000). Local test:
+ *   node bridge-aliyun.js --local 7300        (or: PORT=7300 node bridge-aliyun.js)
+ * The exports.handler above stays for the legacy Event+HTTP-trigger style. */
+function startServer(port) {
   const http = require("http");
   http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const fakeReq = {
-        method: req.method,
-        url: req.url,
-        headers: req.headers,
-        body: Buffer.concat(chunks),
-      };
+      const fakeReq = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks) };
       const fakeRes = {
         setHeader: (k, v) => res.setHeader(k, v),
         setStatusCode: (s) => (res.statusCode = s),
@@ -156,5 +154,11 @@ if (require.main === module && process.argv.includes("--local")) {
       };
       exports.handler(fakeReq, fakeRes);
     });
-  }).listen(port, () => console.log(`bridge test server on :${port}`));
+  }).listen(port, () => console.log(`jobfair bridge listening on :${port}`));
+}
+
+if (require.main === module) {
+  const cliPort = process.argv.includes("--local")
+    ? Number(process.argv[process.argv.indexOf("--local") + 1] || 7300) : null;
+  startServer(cliPort || Number(process.env.PORT) || 9000);
 }
