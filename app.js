@@ -204,11 +204,16 @@ class BridgeClient {
  * "barge" message tells the other phone to stop playing YOUR translation. */
 function bargeFloor() {
   if (state.player) state.player.discard();
-  if (state.bridge) state.bridge.send("barge");
+  // Sentinel text instead of a dedicated kind: the deployed bridge accepts
+  // text/audio/bye only; "__barge__" is intercepted below and never rendered.
+  if (state.bridge) state.bridge.send("text", { text: "__barge__", srcText: "" });
 }
 
 function onBridgeMessage(m) {
-  if (m.kind === "barge") { if (state.player) state.player.discard(); return; }
+  if (m.kind === "barge" || (m.kind === "text" && m.text === "__barge__")) {
+    if (state.player) state.player.discard();
+    return;
+  }
   if (m.kind === "audio" && m.audioB64) {
     state.player.unlock();
     state.player.play(b64decodeToBytes(m.audioB64));
