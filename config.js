@@ -21,7 +21,9 @@ const CONFIG = {
   API_KEY: "",
 
   /* --- Models --- */
-  LIVE_MODEL: "qwen3.8-livetranslate-flash-realtime", // real-time interpretation (newest flash; ASR free/always-on)
+  LIVE_MODEL: "qwen3.5-livetranslate-flash-realtime", // real-time interpretation
+  // "qwen3.8-livetranslate-flash-realtime" also available — 3.5's default VAD
+  // has proven snappier in live tests; switch here if you want to retry 3.8.
   ASR_MODEL: "qwen3-asr-flash-realtime",              // source-language transcript (3.5-model field)
   SUMMARY_MODEL: "qwen-plus",                         // post-call summary
   TURN_MODEL: "qwen3.5-omni-flash",                   // speech->speech translation (turns mode)

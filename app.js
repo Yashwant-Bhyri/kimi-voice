@@ -345,15 +345,15 @@ class PCMPlayer {
 function buildLiveSessionUpdate(cfg, targetLang) {
   const phrases = Object.keys(cfg.HOTWORDS || {});
   const voice = cfg.ENABLE_VOICE_CLONE ? "default" : (cfg.VOICE || "Tina");
-  // Endpointing tuned for a noisy job-fair booth: server VAD (not 3.8's
-  // default speaker_detection, whose fixed 0.5 threshold waits on diarization
-  // and adds seconds before output starts), short silence window.
-  const vad = { type: "server_vad", threshold: 0.2, silence_duration_ms: 600 };
+  // No turn_detection override: the model vendor's own defaults (3.8 =
+  // speaker_detection, 3.5 = server_vad) have been the most reliable in
+  // practice. Measured bridge RTT is only ~0.24s; latency tuning belongs
+  // to the model, not us.
   if ((cfg.LIVE_MODEL || "").indexOf("3.8") !== -1) {
     const session = {
       input_modalities: ["audio"],
       output_modalities: ["text", "audio"],
-      audio: { input: { turn_detection: vad }, output: { voice } },
+      audio: { input: {}, output: { voice } },
       translation: { language: targetLang }
     };
     if (cfg.ENABLE_VOICE_CLONE) {
@@ -367,7 +367,6 @@ function buildLiveSessionUpdate(cfg, targetLang) {
     modalities: ["text", "audio"],
     translation: { language: targetLang },
     input_audio_transcription: { model: cfg.ASR_MODEL },
-    turn_detection: vad,
     voice
   };
   if (cfg.ENABLE_VOICE_CLONE) {
