@@ -82,8 +82,21 @@ const CONFIG = {
   // Your Chinese-side name shown to recruiters (helps the hotwords too):
   CANDIDATE_NAME_ZH: "亚历克斯",
 
-  /* --- Quick phrases for the offline fallback panel (candidate side) --- */
+  /* --- Quick phrases for the offline fallback panel (candidate side) ---
+   * The first three are the curated self-introduction, split into parts so
+   * you control the pacing — each tap speaks ONE part (they queue in order,
+   * never crumpled) and posts it to the recruiter's transcript. Edit the
+   * facts below to match your situation before the fair. */
   PHRASES: [
+    { label: "Intro · Part 1 of 3",
+      zh: "感谢您今天的时间。我叫 Yash，是香港中文大学计算机科学与人工智能专业的大四学生，2027 年毕业。作为国际学生，我符合 IANG 签证的申请条件，可以在香港工作。我还获得了学校和广东省政府提供的全额奖学金。",
+      en: "Thank you for your time today. My name is Yash. I'm a fourth-year Computer Science and Artificial Intelligence major at The Chinese University of Hong Kong, graduating in 2027. As an international student I'm eligible for the IANG visa, which lets me work in Hong Kong. I'm also on a full scholarship from the university and the Guangdong government." },
+    { label: "Intro · Part 2 of 3",
+      zh: "我有一年以上的相关经验。最近我在万兴科技（Wondershare，Filmora 的开发公司）担任 AI 智能体研发实习生，负责构建多智能体系统、检索层、提示词链工程和智能体运行时。在此之前，我在深圳担任 AI 模型工程师，从事经典机器学习与 DSP 特征提取、模型微调，以及在自研 NPU 上进行量化剪枝后的端侧部署。此外，我还参与了约六个月共四个研究项目，主要方向是大语言模型、视觉语言动作模型与机器人技术，最近专注于大模型后训练与推理优化。",
+      en: "I have over twelve months of experience. Most recently I was an AI Agent Engineering R&D intern at Wondershare, the company behind Filmora, where I built multi-agent systems, retrieval layers, prompt harnesses, and agent runtimes. Before that, in Shenzhen, I worked as an AI model engineer on classical ML and DSP feature extraction, model fine-tuning, and deployment on custom NPUs with quantization and pruning. I've also done about six months of research across four projects, mostly on large language models, vision-language-action models, and robotics — recently post-training and inference optimization." },
+    { label: "Intro · Part 3 of 3",
+      zh: "我的职业方向主要有三个：一是 AI 应用与智能体工程；二是 AI 系统工程，包括大模型后训练、推理优化和 GPU 部署；三是 AI/ML 工程，包括模型微调、评测、基准测试以及提示词与上下文工程。我希望找到 2027 年入职的全职岗位，香港或深圳均可。另外，我也愿意从 1 月中旬到 7 月底做全职实习，每周 3 到 4 天——如果合作愉快，希望能有机会转正。",
+      en: "I'm mainly looking at three directions: AI application and agent engineering; AI systems engineering — post-training, inference optimization, and GPU deployment; and AI/ML engineering — fine-tuning, evaluation, benchmarking, and prompt and context engineering. I'm looking for a full-time position starting 2027, in Hong Kong or Shenzhen. I'm also open to a full-time internship from mid-January to the end of July, three to four days a week — and if it goes well, I'd love the chance to convert to full-time." },
     { zh: "你好，很高兴见到你！", en: "Hello, nice to meet you!" },
     { zh: "我是应届毕业生，主修软件工程。", en: "I am a fresh graduate majoring in software engineering." },
     { zh: "我对贵公司的这个岗位非常感兴趣。", en: "I am very interested in this position at your company." },

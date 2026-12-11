@@ -1612,7 +1612,8 @@ function speakText(text, lang) {
     const voices = speechSynthesis.getVoices();
     const v = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(lang === "zh" ? "zh" : "en"));
     if (v) u.voice = v;
-    speechSynthesis.cancel();
+    // No cancel(): stock phrases queue one after another (with your custom
+    // speech in between) instead of cutting each other off.
     speechSynthesis.speak(u);
   } catch (e) { toast("TTS unavailable"); }
 }
@@ -1622,8 +1623,21 @@ function buildPhrases(panel, phrases, speakLang) {
     const text = speakLang === "zh" ? p.zh : p.en;
     const sub = speakLang === "zh" ? p.en : p.zh;
     const b = el("button", "phrase-btn");
-    b.innerHTML = `<div class="phrase-main">${esc(text)}</div><div class="phrase-sub">${esc(sub)}</div>`;
-    b.onclick = () => { state.player.unlock(); speakText(text, speakLang); };
+    b.innerHTML = `${p.label ? `<div class="phrase-label">${esc(p.label)}</div>` : ""}<div class="phrase-main">${esc(text)}</div><div class="phrase-sub">${esc(sub)}</div>`;
+    b.onclick = () => {
+      state.player.unlock();
+      speakText(text, speakLang); // queues after any phrase already playing — no crumple
+      // Push the phrase to the other phone's transcript (and ours) so the
+      // intro lands in the record even though it was spoken, not translated.
+      if (state.bridge && state.bridge.url) state.bridge.send("text", { srcText: p.en || "", text: p.zh || "" });
+      const seg = { srcText: "", stash: "", transText: "", transStash: "",
+        finalSrc: p.en || "", finalTrans: p.zh || "", live: false,
+        _who: state.side === "host" ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" } };
+      renderSegment(seg, "src");
+      renderSegment(seg, "trans");
+      recordTranscript(seg, "src");
+      recordTranscript(seg, "trans");
+    };
     panel.appendChild(b);
   });
 }
