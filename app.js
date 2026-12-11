@@ -287,7 +287,7 @@ class PCMPlayer {
     }
     this.gain = this.ctx.createGain();
     this.gain.connect(this.ctx.destination);
-    this.nextTime = this.ctx.currentTime + 0.2;
+    this.nextTime = this.ctx.currentTime + 0.1;
   }
   play(bytes /* Uint8Array of little-endian PCM16, 24kHz */) {
     if (!this.ctx) return;
@@ -318,7 +318,7 @@ class PCMPlayer {
     // clips or speeds up between chunks.
     const lateBy = this.ctx.currentTime - this.nextTime;
     if (lateBy > 0.35) this.nextTime = this.ctx.currentTime + 0.12;
-    else if (this.nextTime < this.ctx.currentTime + 0.06) this.nextTime = this.ctx.currentTime + 0.06;
+    else if (this.nextTime < this.ctx.currentTime + 0.04) this.nextTime = this.ctx.currentTime + 0.04;
     src.start(this.nextTime);
     this.nextTime += buf.duration;
   }
@@ -330,7 +330,7 @@ class PCMPlayer {
     this.live.clear();
     this.nextTime = this.ctx.currentTime + 0.1;
   }
-  reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.2; }
+  reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.1; }
 }
 
 /* Model-specific session.update payload. The 3.5 and 3.8 livetranslate
@@ -345,11 +345,15 @@ class PCMPlayer {
 function buildLiveSessionUpdate(cfg, targetLang) {
   const phrases = Object.keys(cfg.HOTWORDS || {});
   const voice = cfg.ENABLE_VOICE_CLONE ? "default" : (cfg.VOICE || "Tina");
+  // Endpointing tuned for a noisy job-fair booth: server VAD (not 3.8's
+  // default speaker_detection, whose fixed 0.5 threshold waits on diarization
+  // and adds seconds before output starts), short silence window.
+  const vad = { type: "server_vad", threshold: 0.2, silence_duration_ms: 600 };
   if ((cfg.LIVE_MODEL || "").indexOf("3.8") !== -1) {
     const session = {
       input_modalities: ["audio"],
       output_modalities: ["text", "audio"],
-      audio: { input: {}, output: { voice } },
+      audio: { input: { turn_detection: vad }, output: { voice } },
       translation: { language: targetLang }
     };
     if (cfg.ENABLE_VOICE_CLONE) {
@@ -363,6 +367,7 @@ function buildLiveSessionUpdate(cfg, targetLang) {
     modalities: ["text", "audio"],
     translation: { language: targetLang },
     input_audio_transcription: { model: cfg.ASR_MODEL },
+    turn_detection: vad,
     voice
   };
   if (cfg.ENABLE_VOICE_CLONE) {
@@ -568,7 +573,7 @@ class WebRTCSession {
       this._tapFlush = flush;
       node.port.onmessage = (ev) => {
         q.push(ev.data);
-        if (!timer) timer = setTimeout(flush, 280); // ~3.5 msgs/s, gapless on the far side
+        if (!timer) timer = setTimeout(flush, 120); // ~8 msgs/s while speaking
       };
     } catch (e) {
       // Tap unavailable — fall back to local playback so the call still works.
