@@ -332,7 +332,11 @@ class WebRTCSession {
   }
 
   signalingUrl() {
-    const base = this.cfg.SIGNALING_URL || "/api/realtime/sdp";
+    // Priority: explicit SIGNALING_URL → the phone-to-phone bridge relay
+    // (works from GitHub Pages; CORS-safe) → same-origin (local dev server).
+    const bridge = (this.cfg.BRIDGE_URL || "").replace(/\/+$/, "");
+    const base = this.cfg.SIGNALING_URL ||
+      (bridge ? bridge + "/realtime/sdp" : "/api/realtime/sdp");
     const sep = base.includes("?") ? "&" : "?";
     return `${base}${sep}model=${encodeURIComponent(this.cfg.LIVE_MODEL)}`;
   }
@@ -375,7 +379,12 @@ class WebRTCSession {
       if (this.destroyed) return;
       const resp = await fetch(this.signalingUrl(), {
         method: "POST",
-        headers: { "Content-Type": "application/sdp" },
+        headers: {
+          "Content-Type": "application/sdp",
+          // the bridge relay forwards this to DashScope (it prefers its own
+          // server-side env key when one is configured)
+          ...(this.cfg.API_KEY ? { Authorization: "Bearer " + this.cfg.API_KEY } : {})
+        },
         body: pc.localDescription.sdp,
         signal: AbortSignal.timeout(20000) // never hang on "Connecting…"
       });

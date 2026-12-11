@@ -21,13 +21,18 @@
  *   5. Copy the HTTP trigger URL (https://xxx.cn-beijing.fcapp.run).
  *   6. Paste that URL into the app's ⚙ settings (Bridge URL) on both
  *      phones — or set BRIDGE_URL in config.js.
- *   No secrets here: it only relays encrypted-by-obscurity room
- *   messages; the DashScope key never passes through it.
+ *   Secrets: room messages only. For the SDP relay, prefer setting the
+ *   DASHSCOPE_API_KEY env var (console → Edit Environment Variables) so
+ *   keys never transit; the client-header fallback exists for zero-setup
+ *   static hosting (the key is already client-side there by design).
  *
  * PROTOCOL
  *   POST /send        {room, from, n?, kind:'text'|'audio', text?, audioB64?}
  *   GET  /wait?room=R&after=N   → {msgs:[{n, from, kind, text, audioB64, ts}]}
  *   (holds up to ~25 s if nothing new; client reconnects immediately)
+ *   POST /realtime/sdp?model=M  → WebRTC SDP offer relay for MODE "webrtc"
+ *   (forwards to DashScope; auth from DASHSCOPE_API_KEY env var or the
+ *   client's Authorization header)
  * ============================================================ */
 
 "use strict";
@@ -75,7 +80,7 @@ function appendMsg(room, from, kind, text, audioB64) {
 exports.handler = (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "content-type");
+  res.setHeader("Access-Control-Allow-Headers", "content-type,authorization");
   res.setHeader("Cache-Control", "no-store");
 
   if (req.method === "OPTIONS") { res.setStatusCode(204); res.end(); return; }
@@ -102,6 +107,36 @@ exports.handler = (req, res) => {
       String(ev.text || "").slice(0, 4000),
       String(ev.audioB64 || "").slice(0, 900000)); // ~675 KB raw audio per chunk cap
     return reply(200, { ok: true, n: msg.n });
+  }
+
+  /* ---- WebRTC SDP relay (MODE "webrtc" on static hosting):
+   * the browser cannot do the workspace-scoped SDP exchange against the
+   * DashScope gateway directly from GitHub Pages (CORS), so the SDP offer
+   * posts here and we forward it. Auth: prefer a server-side env key; else
+   * forward the client's own Authorization header (in this app the key
+   * already lives client-side — it is pasted in ⚙ settings on each phone). */
+  if ((path === "/realtime/sdp" || path === "/api/realtime/sdp") && req.method === "POST") {
+    const model = url.searchParams.get("model") || "qwen3.5-livetranslate-flash-realtime";
+    const workspace = process.env.DASHSCOPE_WORKSPACE || "ws-cbbjgfmuoxyif3sm";
+    const regionHost = process.env.DASHSCOPE_REGION_HOST || "cn-beijing.maas.aliyuncs.com";
+    const auth = process.env.DASHSCOPE_API_KEY
+      ? "Bearer " + process.env.DASHSCOPE_API_KEY
+      : (req.headers["authorization"] || "");
+    if (!auth) return reply(400, { error: "missing authorization header" });
+    fetch(`https://${workspace}.${regionHost}/api/v1/webrtc/realtime?model=${encodeURIComponent(model)}`, {
+      method: "POST",
+      headers: { Authorization: auth, "Content-Type": "application/sdp" },
+      body: req.body
+    }).then(async (up) => {
+      res.setStatusCode(up.status);
+      res.setHeader("Content-Type", "application/sdp; charset=utf-8");
+      res.end(await up.text());
+    }).catch((e) => {
+      res.setStatusCode(502);
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.end("sdp upstream failed: " + (e.message || e));
+    });
+    return;
   }
 
   if (path === "/wait" && req.method === "GET") {
