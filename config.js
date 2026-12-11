@@ -35,7 +35,9 @@ const CONFIG = {
    *           returns translated text + speech. No relay needed at all.
    * "live":   legacy WebSocket streaming via PROXY_URL. */
   MODE: "webrtc",
-  SIGNALING_URL: "", // e.g. "https://jobfair-translate.your-account.workers.dev" (empty = same-origin /api/realtime/sdp)
+  SIGNALING_URL: "", // e.g. "https://jobfair-translate.your-account.workers.dev" —
+                     // relays WebRTC signaling AND chat (turns mode + summary),
+                     // so the API key never reaches any browser. Empty = same-origin relay (local dev).
 
   /* --- WebSocket proxy (only used by legacy "live" mode) --- */
   PROXY_URL: "",

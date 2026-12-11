@@ -62,8 +62,12 @@ async function chatFetch(cfg, payload) {
       body: JSON.stringify(payload)
     });
   };
+  // Relay base: explicit SIGNALING_URL (Cloudflare worker) wins; otherwise try
+  // same-origin (serve.mjs local dev). Worker URL is used bare — it accepts
+  // POSTs at any path for SDP, and /api/chat/completions for chat.
+  const relayUrl = (cfg.SIGNALING_URL ? cfg.SIGNALING_URL.replace(/\/+$/, "") : "") + "/api/chat/completions";
   try {
-    const resp = await fetch("/api/chat/completions", {
+    const resp = await fetch(relayUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
