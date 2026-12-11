@@ -49,7 +49,7 @@ const CONFIG = {
    * turn (text + voice) is delivered to the OTHER phone in the room:
    * the recruiter hears Chinese on THEIR phone, you hear English on YOURS.
    * Empty = each phone only plays its own translations locally. */
-  BRIDGE_URL: "",
+  BRIDGE_URL: "https://jobfair-bridge-igdrkwwwbn.cn-hangzhou.fcapp.run",
 
   /* --- Voice --- */
   VOICE: "Tina",                 // output voice when voice clone is off

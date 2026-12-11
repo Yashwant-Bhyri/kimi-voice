@@ -36,7 +36,13 @@ function getConfig() {
   let overrides = {};
   try { overrides = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (e) {}
   const local = (typeof CONFIG_LOCAL !== "undefined") ? CONFIG_LOCAL : {};
-  return Object.assign({}, CONFIG, local, overrides);
+  const eff = Object.assign({}, CONFIG, local);
+  // Empty-string saved values mean "use the built-in default", not "clear it".
+  for (const k in overrides) {
+    const v = overrides[k];
+    if (v !== "" && v !== null && v !== undefined) eff[k] = overrides[k];
+  }
+  return eff;
 }
 function saveOverrides(patch) {
   let overrides = {};
