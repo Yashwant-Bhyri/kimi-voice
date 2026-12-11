@@ -241,7 +241,7 @@ class PCMPlayer {
       try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); }
       catch (e2) { this.supported = false; return; }
     }
-    this.nextTime = this.ctx.currentTime + 0.05;
+    this.nextTime = this.ctx.currentTime + 0.2;
   }
   play(bytes /* Uint8Array of little-endian PCM16, 24kHz */) {
     if (!this.ctx) return;
@@ -265,11 +265,16 @@ class PCMPlayer {
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.ctx.destination);
-    if (this.nextTime < this.ctx.currentTime) this.nextTime = this.ctx.currentTime + 0.05;
+    // Starvation policy: only hard-resync when the queue ran dry by a LOT
+    // (>0.35 s). Small jitters keep their scheduled slot so audio never
+    // clips or speeds up between chunks.
+    const lateBy = this.ctx.currentTime - this.nextTime;
+    if (lateBy > 0.35) this.nextTime = this.ctx.currentTime + 0.12;
+    else if (this.nextTime < this.ctx.currentTime + 0.06) this.nextTime = this.ctx.currentTime + 0.06;
     src.start(this.nextTime);
     this.nextTime += buf.duration;
   }
-  reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.05; }
+  reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.2; }
 }
 
 /* ============================================================
@@ -1241,6 +1246,21 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
   /* ===== robust turn-based mode: pure HTTPS, no proxy needed ===== */
   const mode = state.cfg.MODE || "webrtc";
   if (mode === "turns") {
+    // Bridge audio batcher: accumulates TTS PCM chunks and ships them merged,
+    // so the other phone schedules one continuous buffer run (no chunk gaps).
+    let bridgeAudioQ = [];
+    let bridgeAudioTimer = null;
+    const flushBridgeAudio = () => {
+      if (bridgeAudioTimer) { clearTimeout(bridgeAudioTimer); bridgeAudioTimer = null; }
+      if (!bridgeAudioQ.length) return;
+      let total = 0;
+      for (const c of bridgeAudioQ) total += c.length;
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of bridgeAudioQ) { merged.set(c, off); off += c.length; }
+      bridgeAudioQ = [];
+      if (state.bridge) state.bridge.send("audio", { audioB64: b64encodeBytes(merged) });
+    };
     const session = new TurnSession({
       cfg: state.cfg, sourceLang: srcLang, targetLang: dstLang,
       onStatus: () => {},
@@ -1254,13 +1274,20 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
         }
       },
       onAudio: (bytes) => {
-        state.player.play(bytes);
-        if (state.bridge) state.bridge.send("audio", { audioB64: b64encodeBytes(bytes) });
+        state.player.play(bytes); // local playback is already gapless
+        // Remote playback used to break because each TTS chunk crossed the
+        // network alone (17 roundtrips per sentence over cellular = jitter).
+        // Merge chunks into one bridge message so the other phone receives
+        // a single, fully-scheduled PCM run instead of 17 racing chunks.
+        bridgeAudioQ.push(bytes);
+        if (!bridgeAudioTimer) bridgeAudioTimer = setTimeout(flushBridgeAudio, 700);
+        if (bridgeAudioQ.length >= 4) flushBridgeAudio();
       },
       onBusy: (b) => {
         btn.disabled = b;
         btn.classList.toggle("pressed", false);
         statusLive(b ? (srcLang === "zh" ? "翻译中…" : "Translating…") : "");
+        if (!b) flushBridgeAudio(); // turn finished — ship the tail immediately
       }
     });
     state.session = session;
