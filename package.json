@@ -1,0 +1,9 @@
+{
+  "name": "jobfair-translator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time EN<->ZH voice interpretation web app for job fairs (DashScope LiveTranslate)",
+  "scripts": {
+    "dev": "node serve.mjs"
+  }
+}

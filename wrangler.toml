@@ -1,0 +1,9 @@
+name = "jobfair-translate"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+DASHSCOPE_WORKSPACE = "ws-cbbjgfmuoxyif3sm"
+DASHSCOPE_REGION_HOST = "cn-beijing.maas.aliyuncs.com"
+# DASHSCOPE_API_KEY is a SECRET — set it with:
+#   npx wrangler secret put DASHSCOPE_API_KEY

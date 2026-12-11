@@ -1,0 +1,75 @@
+/* ============================================================
+ *  JobFair Translator — configuration
+ *  Edit the values below, or override them on the lobby screen
+ *  (lobby values are saved in localStorage and take precedence).
+ * ============================================================ */
+
+const CONFIG = {
+  /* --- Alibaba Cloud (DashScope / 百炼) --- */
+  // Workspace-specific endpoints. Replace WORKSPACE_ID if you use a different 百炼 workspace.
+  WORKSPACE_ID: "ws-cbbjgfmuoxyif3sm",
+  REGION_HOST: "cn-beijing.maas.aliyuncs.com", // use "ap-southeast-1.maas.aliyuncs.com" for Singapore keys
+
+  // Your DashScope API key. NOTE: on a static site this key is visible to
+  // anyone who views the page source. This is a TEST key — rotate it after
+  // the job fair. For production, put a small proxy in front (see README).
+  API_KEY: "sk-ws-H.XRHHIPD.L4U9.MEUCIQDzZsH_JJS7jHR5wyer1OgG1jMoP6k0EYF_vnIgWJxDZwIgP3NRfJExiKUMWt6aXiH-UkA0Us5K3hxA07at0Va8PJo",
+
+  /* --- Models --- */
+  LIVE_MODEL: "qwen3.5-livetranslate-flash-realtime", // real-time interpretation
+  ASR_MODEL: "qwen3-asr-flash-realtime",              // source-language transcript
+  SUMMARY_MODEL: "qwen-plus",                         // post-call summary
+  TURN_MODEL: "qwen3.5-omni-flash",                   // speech->speech translation (turns mode)
+
+  /* --- Transport mode ---
+   * "webrtc"  (default): streaming translation on the fly, browser-native
+   *           WebRTC to qwen3.5-livetranslate-flash-realtime. Needs a tiny
+   *           signaling relay for the SDP exchange (serve.mjs locally;
+   *           worker.js on Cloudflare in production — see README).
+   * "turns":  bulletproof fallback — hold to talk, release, one HTTPS call
+   *           returns translated text + speech. No relay needed at all.
+   * "live":   legacy WebSocket streaming via PROXY_URL. */
+  MODE: "webrtc",
+  SIGNALING_URL: "", // e.g. "https://jobfair-translate.your-account.workers.dev" (empty = same-origin /api/realtime/sdp)
+
+  /* --- WebSocket proxy (only used by legacy "live" mode) --- */
+  PROXY_URL: "",
+
+  /* --- Voice --- */
+  VOICE: "Tina",                 // output voice when voice clone is off
+  ENABLE_VOICE_CLONE: false,     // clone YOUR voice into the translated speech
+  VOICE_CLONE_FREQUENCY: "once", // "once" (single speaker) or "always" (multi-speaker)
+
+  /* --- Translation hotwords (source phrase -> fixed translation) --- */
+  HOTWORDS: {
+    // "Your Full Name": "中文名 or fixed transliteration",
+    // "Some Product": "固定译法"
+  },
+
+  /* --- Candidate identity (shown on the recruiter's screen) --- */
+  CANDIDATE_NAME: "Alex",
+  CANDIDATE_HEADLINE: "Software Engineering Graduate",
+  // Your Chinese-side name shown to recruiters (helps the hotwords too):
+  CANDIDATE_NAME_ZH: "亚历克斯",
+
+  /* --- Quick phrases for the offline fallback panel (candidate side) --- */
+  PHRASES: [
+    { zh: "你好，很高兴见到你！", en: "Hello, nice to meet you!" },
+    { zh: "我是应届毕业生，主修软件工程。", en: "I am a fresh graduate majoring in software engineering." },
+    { zh: "我对贵公司的这个岗位非常感兴趣。", en: "I am very interested in this position at your company." },
+    { zh: "这是我的简历，请您看一下。", en: "Here is my resume, please take a look." },
+    { zh: "我可以用英语和您交流吗？这个应用会帮我翻译。", en: "I can communicate in English — this app translates for us." },
+    { zh: "方便加一下您的微信吗？", en: "May I add you on WeChat?" },
+    { zh: "请问后续的面试流程是怎样的？", en: "What is the next step in the interview process?" },
+    { zh: "谢谢您的宝贵时间！", en: "Thank you for your time!" }
+  ],
+
+  /* --- Recruiter-side quick phrases (ZH -> spoken EN) --- */
+  GUEST_PHRASES: [
+    { zh: "请介绍一下你自己。", en: "Please introduce yourself." },
+    { zh: "你为什么想加入我们公司？", en: "Why do you want to join our company?" },
+    { zh: "你有哪些项目经验？", en: "What project experience do you have?" },
+    { zh: "你的期望薪资是多少？", en: "What are your salary expectations?" },
+    { zh: "我们会在一周内联系你。", en: "We will contact you within a week." }
+  ]
+};

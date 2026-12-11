@@ -1,0 +1,1339 @@
+/* ============================================================
+ * JobFair Translator — real-time EN<->ZH interpretation
+ * Protocol: DashScope LiveTranslate Realtime WebSocket
+ * (verified live against qwen3.5-livetranslate-flash-realtime)
+ * ============================================================ */
+"use strict";
+
+/* ---------- helpers ---------- */
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function b64encodeBytes(bytes) {
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+function b64decodeToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/* ---------- effective config (localStorage overrides) ---------- */
+const LS_KEY = "jft_config";
+function getConfig() {
+  let overrides = {};
+  try { overrides = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (e) {}
+  return Object.assign({}, CONFIG, overrides);
+}
+function saveOverrides(patch) {
+  let overrides = {};
+  try { overrides = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (e) {}
+  Object.assign(overrides, patch);
+  localStorage.setItem(LS_KEY, JSON.stringify(overrides));
+}
+
+/* ============================================================
+ * PCM16 mono resampler (linear interpolation) — mic 44.1/48k -> 16k
+ * ============================================================ */
+class Resampler {
+  constructor(fromRate, toRate) {
+    this.ratio = fromRate / toRate;
+    this.leftover = new Float32Array(0);
+  }
+  push(input) {
+    const total = this.leftover.length + input.length;
+    const buf = new Float32Array(total);
+    buf.set(this.leftover, 0);
+    buf.set(input, this.leftover.length);
+    const outCount = Math.floor(total / this.ratio - 1e-6);
+    if (outCount <= 0) { this.leftover = buf; return null; }
+    const out = new Int16Array(outCount);
+    for (let i = 0; i < outCount; i++) {
+      const pos = i * this.ratio;
+      const i0 = Math.floor(pos), frac = pos - i0;
+      const s0 = buf[i0], s1 = buf[Math.min(i0 + 1, total - 1)];
+      const v = s0 + (s1 - s0) * frac;
+      out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+    }
+    this.leftover = buf.slice(outCount === 0 ? 0 : Math.floor(outCount * this.ratio));
+    // keep leftover bounded
+    if (this.leftover.length > this.ratio * 2) this.leftover = this.leftover.slice(-Math.ceil(this.ratio));
+    return out;
+  }
+}
+
+/* ============================================================
+ * AudioWorklet capture node: resamples to 16k PCM16, posts chunks
+ * ============================================================ */
+const CAPTURER_SRC = `
+class JFTCapturer extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ratio = sampleRate / 16000;
+    this.buf = new Float32Array(0);
+  }
+  process(inputs) {
+    const inp = inputs[0] && inputs[0][0];
+    if (!inp) return true;
+    const total = this.buf.length + inp.length;
+    const merged = new Float32Array(total);
+    merged.set(this.buf, 0);
+    merged.set(inp, this.buf.length);
+    const outCount = Math.floor((total - 1) / this.ratio);
+    if (outCount > 0) {
+      const out = new Int16Array(outCount);
+      for (let i = 0; i < outCount; i++) {
+        const pos = i * this.ratio;
+        const i0 = Math.floor(pos), frac = pos - i0;
+        const s0 = merged[i0], s1 = merged[Math.min(i0 + 1, total - 1)];
+        const v = s0 + (s1 - s0) * frac;
+        out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+      }
+      const consumed = Math.floor(outCount * this.ratio);
+      this.buf = merged.slice(consumed);
+      this.port.postMessage(out.buffer, [out.buffer]);
+    } else {
+      this.buf = merged;
+    }
+    return true;
+  }
+}
+registerProcessor("jft-capturer", JFTCapturer);
+`;
+
+/* ============================================================
+ * PCM16 24kHz playback queue
+ * ============================================================ */
+class PCMPlayer {
+  constructor() {
+    this.ctx = null;
+    this.nextTime = 0;
+    this.supported = true;
+  }
+  unlock() {
+    if (this.ctx) { if (this.ctx.state === "suspended") this.ctx.resume(); return; }
+    try {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+    } catch (e) {
+      try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+      catch (e2) { this.supported = false; return; }
+    }
+    this.nextTime = this.ctx.currentTime + 0.05;
+  }
+  play(bytes /* Uint8Array of little-endian PCM16, 24kHz */) {
+    if (!this.ctx) return;
+    const n = bytes.length >> 1;
+    if (n === 0) return;
+    const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, n);
+    const rate = this.ctx.sampleRate;
+    const buf = this.ctx.createBuffer(1, n, rate);
+    const ch = buf.getChannelData(0);
+    if (rate === 24000) {
+      for (let i = 0; i < n; i++) ch[i] = int16[i] / 32768;
+    } else {
+      const k = rate / 24000;
+      const outN = Math.floor(n * k);
+      for (let i = 0; i < outN; i++) {
+        const pos = i / k, i0 = Math.floor(pos), frac = pos - i0;
+        const s0 = int16[i0] / 32768, s1 = (int16[Math.min(i0 + 1, n - 1)]) / 32768;
+        ch[i] = s0 + (s1 - s0) * frac;
+      }
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.ctx.destination);
+    if (this.nextTime < this.ctx.currentTime) this.nextTime = this.ctx.currentTime + 0.05;
+    src.start(this.nextTime);
+    this.nextTime += buf.duration;
+  }
+  reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.05; }
+}
+
+/* ============================================================
+ * WebRTC streaming session (the "on the fly" mode)
+ * Browser-native WebRTC to Qwen-LiveTranslate-Realtime:
+ *  - audio in/out via media tracks (Opus; browser echo cancellation)
+ *  - model events over DataChannel (same JSON protocol as WS)
+ *  - auth at SDP exchange via a tiny same-origin / worker relay
+ * Hold-to-talk = attach/detach the mic track (replaceTrack).
+ * ============================================================ */
+class WebRTCSession {
+  constructor(opts) {
+    // {cfg, sourceLang, targetLang, onStatus, onError, onSource, onTranslation,
+    //  onFinalSource, onFinalTranslation, onAudio(unused), onReady}
+    this.opts = opts;
+    this.cfg = opts.cfg;
+    this.state = "idle"; // idle | connecting | waiting-model | ready
+    this.destroyed = false;
+    this.pc = null; this.sender = null;
+    this.eventChannel = null; this.channels = new Set();
+    this.sessionCreated = false; this.channelOpen = false; this.updateSent = false;
+    this.localStream = null; this.trackAttached = false;
+    this.audioEl = null;
+    this.segments = []; this.srcByItem = new Map();
+    this.reconnectAttempts = 0;
+  }
+
+  signalingUrl() {
+    const base = this.cfg.SIGNALING_URL || "/api/realtime/sdp";
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}model=${encodeURIComponent(this.cfg.LIVE_MODEL)}`;
+  }
+
+  async connect() {
+    if (this.destroyed || this.state === "connecting" || this.state === "ready") return;
+    this.state = "connecting";
+    this.opts.onStatus("connecting");
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    this.pc = pc;
+    const tr = pc.addTransceiver("audio", { direction: "sendrecv" });
+    this.sender = tr.sender;
+    pc.ondatachannel = ({ channel }) => this.bindChannel(channel);
+    this.bindChannel(pc.createDataChannel("oai-events"));
+    pc.ontrack = ({ track }) => {
+      if (track.kind !== "audio") return;
+      if (!this.audioEl) {
+        this.audioEl = document.createElement("audio");
+        this.audioEl.autoplay = true;
+        this.audioEl.style.display = "none";
+        document.body.appendChild(this.audioEl);
+      }
+      const stream = new MediaStream([track]);
+      this.audioEl.srcObject = stream;
+      this.audioEl.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => {
+      const s = pc.connectionState;
+      if (s === "connected") { this.maybeInitModel(); }
+      else if (["failed", "disconnected", "closed"].includes(s)) {
+        if (this.destroyed) return;
+        this.state = "idle";
+        this.opts.onStatus("disconnected");
+        this.teardown();
+        this.scheduleReconnect();
+      }
+    };
+    try {
+      await pc.setLocalDescription(await pc.createOffer());
+      await this.waitIce();
+      if (this.destroyed) return;
+      const resp = await fetch(this.signalingUrl(), {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: pc.localDescription.sdp
+      });
+      if (!resp.ok) {
+        const detail = (await resp.text()).slice(0, 200);
+        throw new Error("信令交换失败 HTTP " + resp.status + " — " + detail + (this.cfg.SIGNALING_URL ? "" : "（请在设置中配置 SIGNALING_URL，或改用 turns 模式）"));
+      }
+      const answer = (await resp.text()).trim().replace(/\r?\n/g, "\r\n") + "\r\n";
+      await pc.setRemoteDescription({ type: "answer", sdp: answer });
+      this.state = "waiting-model";
+    } catch (e) {
+      this.state = "idle";
+      this.destroyed = true; // require fresh session on next press
+      this.teardown();
+      const msg = String(e.message || e);
+      this.opts.onError(msg);
+      // Auto-fallback: on a plain static host (GitHub Pages) there is no
+      // same-origin signaling relay — switch to robust turns mode once.
+      if (/信令交换失败/.test(msg) && !this.cfg.SIGNALING_URL && !this._fellBack) {
+        this._fellBack = true;
+        saveOverrides({ MODE: "turns" });
+        toast(this.opts.sourceLang === "zh"
+          ? "未检测到信令中继，已自动切换到免部署的 turns 模式…"
+          : "No signaling relay found — switching to zero-setup turns mode…");
+        setTimeout(() => location.reload(), 1600);
+      }
+      throw e; // let the caller know the connection is not usable
+    }
+  }
+
+  scheduleReconnect() {
+    if (this.destroyed || this.reconnectAttempts >= 3) return;
+    const delay = Math.min(8000, 1500 * Math.pow(2, this.reconnectAttempts++));
+    this.opts.onStatus("reconnecting", delay);
+    setTimeout(() => { if (!this.destroyed) this.connect().catch(() => {}); }, delay);
+  }
+
+  waitIce() {
+    return new Promise((resolve, reject) => {
+      if (this.pc.iceGatheringState === "complete") return resolve();
+      const to = setTimeout(() => { this.pc.removeEventListener("icegatheringstatechange", h); reject(new Error("ICE 收集超时")); }, 15000);
+      const h = () => { if (this.pc.iceGatheringState === "complete") { clearTimeout(to); this.pc.removeEventListener("icegatheringstatechange", h); resolve(); } };
+      this.pc.addEventListener("icegatheringstatechange", h);
+    });
+  }
+
+  bindChannel(channel) {
+    this.channels.add(channel);
+    channel.onopen = () => { this.channelOpen = true; this.maybeInitModel(); };
+    channel.onmessage = ({ data }) => {
+      let ev; try { ev = JSON.parse(data); } catch (e) { return; }
+      if (ev && typeof ev === "object") this.onModelEvent(ev, channel);
+    };
+    channel.onclose = () => {
+      this.channels.delete(channel);
+      if (channel === this.eventChannel) this.eventChannel = null;
+    };
+    channel.onerror = () => {};
+    if (channel.readyState === "open") channel.onopen();
+  }
+
+  sendModelEvent(ev) {
+    const ch = this.eventChannel || [...this.channels].find((c) => c.readyState === "open");
+    if (!ch) return false;
+    ch.send(JSON.stringify(ev));
+    return true;
+  }
+
+  maybeInitModel() {
+    if (this.destroyed || this.updateSent || !this.sessionCreated || !this.channelOpen ||
+        !this.pc || this.pc.connectionState !== "connected") return;
+    const cfg = this.cfg;
+    const session = {
+      modalities: ["text", "audio"],
+      translation: { language: this.opts.targetLang },
+      input_audio_transcription: { model: cfg.ASR_MODEL },
+      voice: cfg.ENABLE_VOICE_CLONE ? "default" : (cfg.VOICE || "Tina")
+    };
+    if (cfg.ENABLE_VOICE_CLONE) {
+      session.enable_voice_clone = true;
+      session.voice_clone_options = { frequency: cfg.VOICE_CLONE_FREQUENCY };
+    }
+    const phrases = Object.keys(cfg.HOTWORDS || {});
+    if (phrases.length) session.translation.corpus = { phrases: cfg.HOTWORDS };
+    this.updateSent = true;
+    this.sendModelEvent({ type: "session.update", session });
+  }
+
+  onModelEvent(ev, channel) {
+    const t = ev.type;
+    if (t === "session.created") { this.sessionCreated = true; this.eventChannel = channel; this.maybeInitModel(); return; }
+    if (t === "session.updated") {
+      this.state = "ready"; this.reconnectAttempts = 0;
+      this.opts.onStatus("ready");
+      return;
+    }
+    if (t === "error") {
+      if (this.state !== "ready") this.opts.onError("服务端错误: " + JSON.stringify(ev.error || ev).slice(0, 200));
+      return;
+    }
+    if (t === "session.finished") { this.opts.onStatus("finished"); return; }
+    // ---- transcript events (same shapes as the verified WS session) ----
+    if (t === "input_audio_buffer.speech_started") {
+      const seg = { srcItem: ev.item_id, srcText: "", stash: "", transText: "", transStash: "", finalSrc: "", finalTrans: "", live: true };
+      this.segments.push(seg);
+      this.srcByItem.set(ev.item_id, seg);
+      return;
+    }
+    if (t === "conversation.item.input_audio_transcription.text") {
+      const seg = this.srcByItem.get(ev.item_id);
+      if (seg) { seg.srcText = ev.text || ""; seg.stash = ev.stash || ""; this.opts.onSource(seg); this.opts.onTranslation(seg); }
+      return;
+    }
+    if (t === "conversation.item.input_audio_transcription.completed") {
+      const seg = this.srcByItem.get(ev.item_id);
+      if (seg) { seg.finalSrc = ev.transcript || seg.srcText; this.opts.onFinalSource(seg); this.opts.onSource(seg); }
+      return;
+    }
+    if (t === "conversation.item.created") {
+      const item = ev.item || {};
+      if ((item.content || []).some((p) => p.type === "input_audio")) return;
+      if (item.role === "assistant") {
+        const seg = [...this.segments].reverse().find((s) => s.live && !s.transItem);
+        if (seg) { seg.transItem = item.id; (this.transByItem = this.transByItem || new Map()).set(item.id, seg); }
+      }
+      return;
+    }
+    if (t === "response.audio_transcript.text" || t === "response.text.text") {
+      const map = this.transByItem || new Map();
+      let seg = map.get(ev.item_id);
+      if (!seg) { seg = [...this.segments].reverse().find((s) => s.live); if (seg) { seg.transItem = ev.item_id; map.set(ev.item_id, seg); } this.transByItem = map; }
+      if (seg) { seg.transText = ev.text || ""; seg.transStash = ev.stash || ""; this.opts.onTranslation(seg); this.opts.onSource(seg); }
+      return;
+    }
+    if (t === "response.audio_transcript.done" || t === "response.text.done") {
+      const seg = (this.transByItem || new Map()).get(ev.item_id);
+      if (seg) { seg.finalTrans = ev.transcript || ev.text || seg.transText; seg.transStash = ""; this.opts.onFinalTranslation(seg); this.opts.onTranslation(seg); }
+      return;
+    }
+    if (t === "response.done") { this.segments.forEach((s) => { s.live = false; }); return; }
+  }
+
+  /* ---- hold-to-talk: attach/detach mic track ---- */
+  async ensureMic() {
+    if (!this.localStream) {
+      this.localStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false
+      });
+    }
+    return this.localStream;
+  }
+
+  async startCapture() {
+    if (this.trackAttached) return true;
+    if (!this.pc || this.pc.connectionState !== "connected" || this.state !== "ready" || !this.sender) {
+      this.opts.onError(this.opts.sourceLang === "zh"
+        ? "连接尚未就绪，请稍候再试。"
+        : "Connection is not ready yet — please wait and try again.");
+      return false;
+    }
+    try {
+      const stream = await this.ensureMic();
+      await this.sender.replaceTrack(stream.getAudioTracks()[0]);
+      this.trackAttached = true;
+      return true;
+    } catch (e) {
+      this.opts.onError("麦克风不可用: " + (e.message || e.name));
+      return false;
+    }
+  }
+
+  async stopCapture() {
+    if (!this.trackAttached) return;
+    this.trackAttached = false;
+    try { await this.sender.replaceTrack(null); } catch (e) {}
+  }
+
+  finish() {
+    this.destroyed = true;
+    try { this.sendModelEvent({ type: "session.finish" }); } catch (e) {}
+    setTimeout(() => this.teardown(), 1500);
+  }
+
+  teardown() {
+    if (this.localStream) { this.localStream.getTracks().forEach((t2) => t2.stop()); this.localStream = null; }
+    this.channels.forEach((c) => { try { c.close(); } catch (e) {} });
+    this.channels.clear();
+    if (this.audioEl) { this.audioEl.pause(); this.audioEl.remove(); this.audioEl = null; }
+    if (this.pc) { try { this.pc.close(); } catch (e) {} this.pc = null; }
+    this.trackAttached = false; this.channelOpen = false; this.sessionCreated = false; this.updateSent = false;
+  }
+}
+
+/* ============================================================
+ * Robust turn-based session (pure HTTPS, no WebSocket, no proxy)
+ * Hold to talk -> release -> ONE fetch() does speech-to-speech
+ * translation; a second parallel call transcribes the source.
+ * Verified: 2.4s to first audio on qwen3.5-omni-flash.
+ * ============================================================ */
+function buildWav(pcmBytes, sampleRate) {
+  const buf = new ArrayBuffer(44 + pcmBytes.length);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, "RIFF"); v.setUint32(4, 36 + pcmBytes.length, true); ws(8, "WAVE");
+  ws(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36, "data"); v.setUint32(40, pcmBytes.length, true);
+  new Uint8Array(buf, 44).set(pcmBytes);
+  return new Uint8Array(buf);
+}
+
+class TurnSession {
+  constructor(opts) {
+    // {cfg, sourceLang, targetLang, onStatus, onError, onSeg, onFinalSource, onFinalTranslation, onAudio, onBusy}
+    this.opts = opts;
+    this.cfg = opts.cfg;
+    this.audioCtx = null; this.workletNode = null; this.stream = null;
+    this.sending = false;
+    this.recorded = [];
+    this.busy = false;
+    this.seg = null;
+    this.destroyed = false;
+  }
+
+  /* ---------- mic capture (same worklet pipeline as live mode) ---------- */
+  async startCapture() {
+    if (this.sending || this.busy) return !this.busy;
+    try {
+      if (!this.audioCtx) {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (this.audioCtx.state === "suspended") await this.audioCtx.resume();
+        await this.audioCtx.audioWorklet.addModule(
+          URL.createObjectURL(new Blob([CAPTURER_SRC], { type: "application/javascript" }))
+        );
+        this.workletNode = new AudioWorkletNode(this.audioCtx, "jft-capturer");
+        this.workletNode.port.onmessage = (e) => { if (this.sending) this.recorded.push(new Uint8Array(e.data)); };
+        this.audioCtx.createMediaStreamSource(this.stream).connect(this.workletNode);
+      }
+      if (this.audioCtx.state === "suspended") await this.audioCtx.resume();
+      this.recorded = [];
+      this.sending = true;
+      // new transcript segment for this turn
+      this.seg = { srcText: "…", transText: "…", finalSrc: "", finalTrans: "", live: true };
+      this.opts.onSeg(this.seg);
+      return true;
+    } catch (e) {
+      this.opts.onError("麦克风不可用: " + (e.message || e.name));
+      return false;
+    }
+  }
+
+  stopCapture() { this.sending = false; }
+
+  releaseDevices() {
+    this.stopCapture();
+    if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
+    if (this.audioCtx) { this.audioCtx.close().catch(() => {}); this.audioCtx = null; this.workletNode = null; }
+  }
+
+  finish() { this.destroyed = true; this.releaseDevices(); }
+
+  /* ---------- turn submission ---------- */
+  static transPrompt(srcLang, targetLang, nameZh) {
+    if (srcLang === "en") {
+      return "You are a professional simultaneous interpreter at a job fair" + (nameZh ? ` helping a candidate named ${nameZh}` : "") +
+        `. Translate the user's English speech into natural, spoken-style Simplified Chinese. Output ONLY the Chinese translation, nothing else. Keep it concise — it will be read aloud.`;
+    }
+    return "你是招聘会上的专业同声传译。请把用户的中文讲话翻译成自然、口语化的英语，只输出英文译文，不要输出任何其他内容。译文要简洁，将会被朗读出来。";
+  }
+
+  async submitTurn() {
+    if (this.busy || this.destroyed) return;
+    const seg = this.seg;
+    if (!seg) return;
+    let total = 0;
+    this.recorded.forEach((c) => (total += c.length));
+    if (total < 3200) { // < 0.1s of speech — treat as accidental tap
+      seg.live = false; seg.srcText = ""; seg.transText = "";
+      this.opts.onSeg(seg);
+      this.seg = null;
+      return;
+    }
+    const pcm = new Uint8Array(total);
+    let off = 0;
+    this.recorded.forEach((c) => { pcm.set(c, off); off += c.length; });
+    this.recorded = [];
+    const wav = buildWav(pcm, 16000);
+    this.busy = true;
+    this.opts.onBusy(true);
+    seg.srcText = "…"; seg.transText = "…";
+    this.opts.onSeg(seg);
+
+    const pTrans = this.streamTranslation(wav, seg);
+    const pAsr = this.streamTranscript(wav, seg);
+    await Promise.allSettled([pTrans, pAsr]);
+    seg.live = false;
+    if (seg.transText === "…") seg.transText = "";
+    this.opts.onFinalTranslation(seg);
+    if (seg.finalSrc || seg.srcText !== "…") this.opts.onFinalSource(seg);
+    this.opts.onSeg(seg);
+    this.busy = false;
+    this.opts.onBusy(false);
+    this.seg = null;
+  }
+
+  apiUrl() {
+    return `https://${this.cfg.WORKSPACE_ID}.${this.cfg.REGION_HOST}/compatible-mode/v1/chat/completions`;
+  }
+  authHeaders() {
+    return { "Authorization": "Bearer " + this.cfg.API_KEY, "Content-Type": "application/json" };
+  }
+
+  async *sse(resp) {
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        const t = line.trim();
+        if (t.startsWith("data:")) yield t.slice(5).trim();
+      }
+    }
+  }
+
+  async streamTranslation(wav, seg) {
+    const isHost = this.opts.sourceLang === "en";
+    const b64 = b64encodeBytes(wav);
+    const payload = {
+      model: this.cfg.TURN_MODEL,
+      messages: [
+        { role: "system", content: TurnSession.transPrompt(this.opts.sourceLang, this.opts.targetLang, this.cfg.CANDIDATE_NAME_ZH) },
+        { role: "user", content: [{ type: "input_audio", "input_audio": { data: "data:;base64," + b64, format: "wav" } }] }
+      ],
+      modalities: ["text", "audio"],
+      audio: { voice: this.cfg.VOICE || "Tina", format: "wav" },
+      stream: true,
+      stream_options: { include_usage: true }
+    };
+    try {
+      const resp = await fetch(this.apiUrl(), { method: "POST", headers: this.authHeaders(), body: JSON.stringify(payload) });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      let text = "";
+      for await (const data of this.sse(resp)) {
+        if (data === "[DONE]") break;
+        let ev; try { ev = JSON.parse(data); } catch (e) { continue; }
+        const chs = ev.choices || [];
+        if (!chs.length) continue;
+        const ch = chs[0].delta || {};
+        if (ch.content) { text += ch.content; seg.transText = text; this.opts.onSeg(seg); }
+        const aud = ch.audio || {};
+        if (aud.data) this.opts.onAudio(b64decodeToBytes(aud.data));
+      }
+      if (text) { seg.finalTrans = text; }
+    } catch (e) {
+      seg.finalTrans = seg.finalTrans || "";
+      seg.transText = (seg.transText && seg.transText !== "…") ? seg.transText : (isHost ? "(translation failed — please try again)" : "（翻译失败，请重试）");
+      this.opts.onSeg(seg);
+    }
+  }
+
+  async streamTranscript(wav, seg) {
+    const b64 = b64encodeBytes(wav);
+    const payload = {
+      model: "qwen3.8-omni-flash",
+      messages: [
+        { role: "system", content: this.opts.sourceLang === "en"
+          ? "Transcribe the user's English speech VERBATIM. Output only the transcript, no commentary."
+          : "请逐字转写用户的中文讲话，只输出转写文本，不要任何评论。" },
+        { role: "user", content: [{ type: "input_audio", "input_audio": { data: "data:;base64," + b64, format: "wav" } }] }
+      ],
+      modalities: ["text"],
+      stream: true,
+      enable_thinking: false
+    };
+    try {
+      const resp = await fetch(this.apiUrl(), { method: "POST", headers: this.authHeaders(), body: JSON.stringify(payload) });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      let text = "";
+      for await (const data of this.sse(resp)) {
+        if (data === "[DONE]") break;
+        let ev; try { ev = JSON.parse(data); } catch (e) { continue; }
+        const chs = ev.choices || [];
+        if (!chs.length) continue;
+        const ch = chs[0].delta || {};
+        if (ch.reasoning_content) continue; // never show chain-of-thought
+        if (ch.content) { text += ch.content; seg.srcText = text; this.opts.onSeg(seg); }
+      }
+      if (text) seg.finalSrc = text;
+    } catch (e) {
+      if (!seg.finalSrc && seg.srcText === "…") seg.srcText = "";
+    }
+  }
+}
+
+
+class TranslateSession {
+  constructor(opts) {
+    this.opts = opts; // {cfg, sourceLang, targetLang, onStatus, onSource, onTranslation, onAudio, onFinalSource, onFinalTranslation, onError}
+    this.ws = null;
+    this.state = "idle"; // idle | connecting | ready | closed
+    this.audioCtx = null;
+    this.workletNode = null;
+    this.stream = null;
+    this.sending = false;
+    this.pendingChunks = [];
+    this.sendTimer = null;
+    this.reconnectAttempts = 0;
+    this.destroyed = false;
+    this.segments = []; // {srcItem, srcText, stash, transItem, transText, transStash, finalSrc, finalTrans}
+    this.srcByItem = new Map();
+  }
+
+  wsUrl(cfg) {
+    // PROXY MODE (recommended for static hosting): a tiny WebSocket proxy
+    // (Cloudflare Worker — see worker.js / README) injects the Authorization
+    // header server-side. The gateway's api_key query-param auth accepts the
+    // handshake but silently drops ASR/translation results, so direct
+    // browser connections do NOT work. PROXY_URL must be set for the app to
+    // function; it can be ws:// or wss://.
+    if (cfg.PROXY_URL) {
+      const sep = cfg.PROXY_URL.includes("?") ? "&" : "?";
+      return `${cfg.PROXY_URL}${sep}model=${encodeURIComponent(cfg.LIVE_MODEL)}`;
+    }
+    return `wss://${cfg.WORKSPACE_ID}.${cfg.REGION_HOST}/api-ws/v1/realtime?model=${encodeURIComponent(cfg.LIVE_MODEL)}&api_key=${encodeURIComponent(cfg.API_KEY)}`;
+  }
+
+  sessionUpdatePayload(cfg) {
+    // NOTE: turn detection left at server defaults (server_vad, threshold 0.2,
+    // 1000 ms silence) — this exact configuration was verified end-to-end.
+    const session = {
+      modalities: ["text", "audio"],
+      translation: { language: this.opts.targetLang },
+      input_audio_transcription: { model: cfg.ASR_MODEL }
+    };
+    if (cfg.ENABLE_VOICE_CLONE) {
+      session.enable_voice_clone = true;
+      session.voice_clone_options = { frequency: cfg.VOICE_CLONE_FREQUENCY };
+      session.voice = "default";
+    } else if (cfg.VOICE) {
+      session.voice = cfg.VOICE;
+    }
+    const phrases = Object.keys(cfg.HOTWORDS || {});
+    if (phrases.length) session.translation.corpus = { phrases: cfg.HOTWORDS };
+    return { type: "session.update", session };
+  }
+
+  connect() {
+    if (this.destroyed || this.state === "connecting") return;
+    const cfg = this.opts.cfg;
+    this.state = "connecting";
+    this.opts.onStatus("connecting");
+    let ws;
+    try {
+      ws = new WebSocket(this.wsUrl(cfg));
+    } catch (e) {
+      this.opts.onError("WebSocket 创建失败: " + e.message);
+      this.state = "idle";
+      return;
+    }
+    this.ws = ws;
+    ws.onopen = () => {
+      // send session config immediately; server confirms with session.updated
+      try { ws.send(JSON.stringify(this.sessionUpdatePayload(cfg))); } catch (e) {}
+    };
+    ws.onmessage = (m) => this.onEvent(JSON.parse(m.data));
+    ws.onerror = () => { /* followed by onclose */ };
+    ws.onclose = (ev) => {
+      if (this.destroyed) return;
+      if (this.state === "ready") {
+        this.state = "idle";
+        this.opts.onStatus("disconnected");
+        this.scheduleReconnect();
+      } else {
+        this.state = "idle";
+        this.destroyed = true; // let the next press create a fresh session
+        this.opts.onStatus("failed");
+        this.opts.onError("连接失败或被拒绝（" + (ev.reason || ev.code) + "）。请检查 API Key、模型名和网络。");
+      }
+    };
+  }
+
+  scheduleReconnect() {
+    if (this.destroyed) return;
+    const delay = Math.min(15000, 1000 * Math.pow(2, this.reconnectAttempts++));
+    this.opts.onStatus("reconnecting", delay);
+    setTimeout(() => { if (!this.destroyed) this.connect(); }, delay);
+  }
+
+  onEvent(ev) {
+    const t = ev.type;
+    if (t === "session.created") return;
+    if (t === "session.updated") {
+      this.state = "ready";
+      this.reconnectAttempts = 0;
+      this.opts.onStatus("ready");
+      return;
+    }
+    if (t === "error") {
+      const msg = (ev.error && (ev.error.message || ev.error.code)) || JSON.stringify(ev);
+      if (this.state !== "ready") { this.opts.onError("服务端错误: " + msg); }
+      return;
+    }
+    if (t === "session.finished") { this.state = "idle"; this.opts.onStatus("finished"); return; }
+
+    if (t === "input_audio_buffer.speech_started") {
+      const seg = { srcItem: ev.item_id, srcText: "", stash: "", transText: "", transStash: "", finalSrc: "", finalTrans: "", live: true };
+      this.segments.push(seg);
+      this.srcByItem.set(ev.item_id, seg);
+      return;
+    }
+    if (t === "conversation.item.input_audio_transcription.text") {
+      const seg = this.srcByItem.get(ev.item_id);
+      if (seg) { seg.srcText = ev.text || ""; seg.stash = ev.stash || ""; this.emitSeg(seg); }
+      return;
+    }
+    if (t === "conversation.item.input_audio_transcription.completed") {
+      const seg = this.srcByItem.get(ev.item_id);
+      if (seg) { seg.finalSrc = ev.transcript || seg.srcText; this.opts.onFinalSource(seg); this.emitSeg(seg); }
+      return;
+    }
+    if (t === "response.created") { return; }
+    if (t === "conversation.item.created") {
+      const item = ev.item || {};
+      // skip source items (they carry input_audio content)
+      if ((item.content || []).some((p) => p.type === "input_audio")) return;
+      if (item.role === "assistant") {
+        // new translation response: attach to the newest live/final segment without translation
+        const seg = [...this.segments].reverse().find((s) => s.live && !s.transItem);
+        if (seg) { seg.transItem = item.id; this.transByItem = this.transByItem || new Map(); this.transByItem.set(item.id, seg); }
+      }
+      return;
+    }
+    if (t === "response.audio_transcript.text" || t === "response.text.text") {
+      const map = this.transByItem || new Map();
+      let seg = map.get(ev.item_id);
+      if (!seg) { seg = [...this.segments].reverse().find((s) => s.live); if (seg) { seg.transItem = ev.item_id; map.set(ev.item_id, seg); } this.transByItem = map; }
+      if (seg) { seg.transText = ev.text || ""; seg.transStash = ev.stash || ""; this.emitSeg(seg); }
+      return;
+    }
+    if (t === "response.audio_transcript.done" || t === "response.text.done") {
+      const map = this.transByItem || new Map();
+      const seg = map.get(ev.item_id);
+      if (seg) { seg.finalTrans = ev.transcript || ev.text || seg.transText; seg.transStash = ""; this.opts.onFinalTranslation(seg); this.emitSeg(seg); }
+      return;
+    }
+    if (t === "response.audio.delta") {
+      this.opts.onAudio(b64decodeToBytes(ev.delta));
+      return;
+    }
+    if (t === "response.done") {
+      const segs = this.segments.filter((s) => s.live);
+      segs.forEach((s) => { s.live = false; });
+      return;
+    }
+  }
+
+  emitSeg(seg) { this.opts.onSource(seg); this.opts.onTranslation(seg); }
+
+  /* ---------- mic capture ---------- */
+  async startCapture() {
+    if (this.sending) return true;
+    try {
+      if (!this.audioCtx) {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (this.audioCtx.state === "suspended") await this.audioCtx.resume();
+        await this.audioCtx.audioWorklet.addModule(
+          URL.createObjectURL(new Blob([CAPTURER_SRC], { type: "application/javascript" }))
+        );
+        this.workletNode = new AudioWorkletNode(this.audioCtx, "jft-capturer");
+        this.workletNode.port.onmessage = (e) => {
+          if (this.sending) this.pendingChunks.push(new Uint8Array(e.data));
+        };
+        const srcNode = this.audioCtx.createMediaStreamSource(this.stream);
+        srcNode.connect(this.workletNode);
+        // worklet need not connect to destination (no monitoring)
+      }
+      if (this.audioCtx.state === "suspended") await this.audioCtx.resume();
+      this.sending = true;
+      this.pendingChunks = [];
+      this.sendTimer = setInterval(() => this.flushAudio(), 100);
+      return true;
+    } catch (e) {
+      this.opts.onError("麦克风不可用: " + (e.message || e.name));
+      return false;
+    }
+  }
+
+  flushAudio() {
+    if (!this.sending || !this.ws || this.ws.readyState !== 1) return;
+    if (!this.pendingChunks.length) return;
+    let total = 0;
+    this.pendingChunks.forEach((c) => (total += c.length));
+    const merged = new Uint8Array(total);
+    let off = 0;
+    this.pendingChunks.forEach((c) => { merged.set(c, off); off += c.length; });
+    this.pendingChunks = [];
+    this.ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio: b64encodeBytes(merged) }));
+  }
+
+  stopCapture() {
+    this.sending = false;
+    if (this.sendTimer) { clearInterval(this.sendTimer); this.sendTimer = null; }
+    this.flushAudio();
+  }
+
+  releaseDevices() {
+    this.stopCapture();
+    if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
+    if (this.audioCtx) { this.audioCtx.close().catch(() => {}); this.audioCtx = null; this.workletNode = null; }
+  }
+
+  finish() {
+    this.destroyed = true;
+    this.releaseDevices();
+    if (this.ws && this.ws.readyState === 1) {
+      try { this.ws.send(JSON.stringify({ type: "session.finish" })); } catch (e) {}
+      const ws = this.ws;
+      setTimeout(() => { try { ws.close(); } catch (e) {} }, 3000);
+    }
+  }
+}
+
+/* ============================================================
+ * UI / screens
+ * ============================================================ */
+const I18N = {
+  host: {
+    title: "JobFair Translator", subtitle: "Real-time English ⇄ Chinese voice interpretation",
+    nameLabel: "Your name", start: "Start Session", settings: "API settings",
+    roomReady: "Session ready!", showQr: "Have the recruiter scan this QR code (or open the link):",
+    joinLink: "Join link", copy: "Copy", resume: "My Resume",
+    holdToTalk: "HOLD TO TALK", release: "Release to send",
+    youSaid: "You said", translation: "Chinese translation",
+    endCall: "End call", phrases: "Quick phrases",
+    summaryTitle: "Call summary", sendEmail: "Email this summary",
+    emailPlaceholder: "Recruiter's email", newCall: "New session",
+    connecting: "Connecting…", ready: "Connected — ready to talk", disconnected: "Disconnected — reconnecting…",
+    micDenied: "Microphone access denied. Please allow mic and reload.",
+    transcript: "Full transcript", contactTitle: "Contact collected",
+    mailtoFallback: "Open in mail app", copied: "Copied to clipboard"
+  },
+  guest: {
+    title: "实时翻译对话", subtitle: "中文 ⇄ 英语 同声传译",
+    join: "加入对话", joined: "已加入对话",
+    holdToTalk: "按住 说话", release: "松开结束",
+    youSaid: "您说的（中文）", translation: "英文翻译",
+    viewResume: "查看简历", endCall: "结束对话", phrases: "常用语",
+    summaryTitle: "对话总结", yourInfo: "留下您的联系方式",
+    name: "姓名", company: "公司", email: "邮箱", wechat: "微信",
+    makeQr: "生成二维码", qrHint: "请应聘者扫描二维码获取联系方式",
+    connecting: "连接中…", ready: "已连接，可以开始说话", disconnected: "连接已断开，正在重连…",
+    micDenied: "无法访问麦克风，请允许权限后刷新页面。",
+    sendToCandidate: "完成"
+  }
+};
+
+let state = {
+  side: "host",
+  room: null,
+  cfg: getConfig(),
+  t: I18N.host,
+  session: null,
+  player: new PCMPlayer(),
+  segEls: new Map(),
+  transcript: [], // {role:'me'|'them', source, translation}
+  summaryText: "",
+  guestContact: null
+};
+
+/* ---------- screen switching ---------- */
+function showScreen(name) {
+  document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + name));
+  window.scrollTo(0, 0);
+}
+
+/* ---------- lobby (host) ---------- */
+function initLobby() {
+  const t = state.t;
+  $("lobby-title").textContent = t.title;
+  $("lobby-sub").textContent = t.subtitle;
+  $("label-name").textContent = t.nameLabel;
+  $("btn-start").textContent = t.start;
+  $("btn-settings").textContent = "⚙ " + t.settings;
+  const saved = state.cfg;
+  $("input-name").value = localStorage.getItem("jft_name") || saved.CANDIDATE_NAME || "";
+  $("input-key").value = saved.API_KEY || "";
+  $("input-model").value = saved.LIVE_MODEL || "";
+  $("input-proxy").value = saved.PROXY_URL || "";
+  if ($("input-signaling")) $("input-signaling").value = saved.SIGNALING_URL || "";
+  if ($("select-mode")) $("select-mode").value = saved.MODE || "webrtc";
+  $("btn-start").onclick = startHost;
+  $("btn-settings").onclick = () => $("settings-panel").classList.toggle("hidden");
+  $("btn-save-settings").onclick = () => {
+    saveOverrides({
+      API_KEY: $("input-key").value.trim(),
+      LIVE_MODEL: $("input-model").value.trim(),
+      PROXY_URL: $("input-proxy").value.trim(),
+      SIGNALING_URL: $("input-signaling") ? $("input-signaling").value.trim() : "",
+      MODE: $("select-mode") ? $("select-mode").value : "webrtc"
+    });
+    state.cfg = getConfig();
+    $("settings-panel").classList.add("hidden");
+    toast(t.ready === undefined ? "Saved" : "Settings saved");
+  };
+  // deep link: ?room=XXXX&side=guest
+  const q = new URLSearchParams(location.search);
+  if (q.get("side") === "guest" && q.get("room")) {
+    state.side = "guest";
+    state.t = I18N.guest;
+    state.room = q.get("room");
+    initGuestLive();
+    showScreen("guest-join");
+  } else {
+    showScreen("lobby");
+  }
+}
+
+function startHost() {
+  const name = $("input-name").value.trim() || "Candidate";
+  localStorage.setItem("jft_name", name);
+  state.name = name;
+  saveOverrides({ API_KEY: $("input-key").value.trim(), LIVE_MODEL: $("input-model").value.trim() });
+  state.cfg = getConfig();
+  state.room = String(Math.floor(100000 + Math.random() * 900000));
+  const joinUrl = `${location.origin}${location.pathname}?room=${state.room}&side=guest`;
+  $("t-room-ready").textContent = state.t.roomReady;
+  $("t-show-qr").textContent = state.t.showQr;
+  $("room-code").textContent = state.room;
+  $("join-url").value = joinUrl;
+  const qrBox = $("qrcode"); qrBox.innerHTML = "";
+  new QRCode(qrBox, { text: joinUrl, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+  $("btn-copy-link").onclick = () => { navigator.clipboard && navigator.clipboard.writeText(joinUrl); toast(state.t.copied); };
+  $("btn-copy-code").onclick = () => { navigator.clipboard && navigator.clipboard.writeText(state.room); toast(state.t.copied); };
+  showScreen("room");
+}
+
+function enterLiveFromRoom() { initHostLive(); showScreen("live"); }
+
+/* ---------- live screen (host) ---------- */
+function liveCommonLabels(t, isGuest) {
+  $("t-you-said").textContent = t.youSaid;
+  $("t-translation").textContent = t.translation;
+  $("btn-end").textContent = t.endCall;
+  $("btn-resume").textContent = isGuest ? t.viewResume : t.resume;
+  $("btn-resume").onclick = () => window.open("resume.html", "_blank");
+  $("btn-phrases").textContent = "💬 " + t.phrases;
+}
+
+function initHostLive() {
+  const t = state.t;
+  liveCommonLabels(t, false);
+  $("live-title").textContent = `${t.title} — ${state.name || ""}`;
+  buildPhrases($("phrases-panel"), state.cfg.PHRASES, "zh");
+  $("btn-phrases").onclick = () => $("phrases-panel").classList.toggle("hidden");
+  $("btn-end").onclick = endCall;
+  setupTalkButton($("talk-btn"), $("talk-hint"), "en", "zh");
+  status(t.connecting);
+}
+
+function initGuestLive() {
+  const t = state.t;
+  document.documentElement.lang = "zh-CN";
+  $("gj-title").textContent = t.title;
+  $("gj-sub").textContent = `${t.subtitle} · Room ${state.room}`;
+  $("btn-gj-join").textContent = t.join;
+  $("btn-gj-join").onclick = () => {
+    $("live-title").textContent = `${t.title} — ${state.cfg.CANDIDATE_NAME_ZH || state.cfg.CANDIDATE_NAME}`;
+    liveCommonLabels(t, true);
+    buildPhrases($("phrases-panel"), state.cfg.GUEST_PHRASES, "en");
+    $("btn-phrases").onclick = () => $("phrases-panel").classList.toggle("hidden");
+    $("btn-end").onclick = endCall;
+    setupTalkButton($("talk-btn"), $("talk-hint"), "zh", "en");
+    status(t.connecting);
+    showScreen("live");
+  };
+}
+
+/* ---------- talk button + session ---------- */
+function setupTalkButton(btn, hint, srcLang, dstLang) {
+  const t = state.t;
+  btn.textContent = t.holdToTalk;
+  hint.textContent = "";
+
+  /* ===== robust turn-based mode: pure HTTPS, no proxy needed ===== */
+  const mode = state.cfg.MODE || "webrtc";
+  if (mode === "turns") {
+    const session = new TurnSession({
+      cfg: state.cfg, sourceLang: srcLang, targetLang: dstLang,
+      onStatus: () => {},
+      onError: (msg) => status(msg, true),
+      onSeg: (seg) => { renderSegment(seg, "src"); renderSegment(seg, "trans"); },
+      onFinalSource: (seg) => recordTranscript(seg, "src"),
+      onFinalTranslation: (seg) => recordTranscript(seg, "trans"),
+      onAudio: (bytes) => state.player.play(bytes),
+      onBusy: (b) => {
+        btn.disabled = b;
+        btn.classList.toggle("pressed", false);
+        statusLive(b ? (srcLang === "zh" ? "翻译中…" : "Translating…") : "");
+      }
+    });
+    state.session = session;
+    status(t.ready + (srcLang === "zh" ? "（按住说话，松开翻译）" : " — hold to talk, release to translate"));
+
+    const down = async (e) => {
+      e.preventDefault();
+      state.player.unlock();
+      if (session.busy) return;
+      const ok = await session.startCapture();
+      if (ok) { btn.classList.add("pressed"); hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
+    };
+    const up = async () => {
+      if (!session.sending) return;
+      btn.classList.remove("pressed");
+      hint.textContent = "";
+      session.stopCapture();
+      statusLive("");
+      await session.submitTurn();
+    };
+    btn.addEventListener("pointerdown", down);
+    btn.addEventListener("pointerup", up);
+    btn.addEventListener("pointercancel", up);
+    btn.addEventListener("pointerleave", (e) => { if (e.buttons) up(); });
+    return;
+  }
+
+  /* ===== WebRTC streaming mode (default): streams translation on the fly ===== */
+  if (mode === "webrtc") {
+    const session = new WebRTCSession({
+      cfg: state.cfg, sourceLang: srcLang, targetLang: dstLang,
+      onStatus: (s) => {
+        if (s === "ready") status(t.ready);
+        else if (s === "connecting") status(t.connecting);
+        else if (s === "disconnected" || s === "reconnecting") status(t.disconnected);
+      },
+      onError: (msg) => status(msg, true),
+      onSource: (seg) => renderSegment(seg, "src"),
+      onTranslation: (seg) => renderSegment(seg, "trans"),
+      onFinalSource: (seg) => recordTranscript(seg, "src"),
+      onFinalTranslation: (seg) => recordTranscript(seg, "trans"),
+      onAudio: () => {}
+    });
+    state.session = session;
+    status(t.connecting);
+
+    const down = async (e) => {
+      e.preventDefault();
+      session.destroyed = false; // allow reconnect attempts on a new press
+      const ok = await session.connect().then(() => session.startCapture()).catch(() => false);
+      if (ok) { btn.classList.add("pressed"); hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
+    };
+    const up = async () => {
+      btn.classList.remove("pressed");
+      hint.textContent = "";
+      await session.stopCapture();
+      statusLive("");
+    };
+    btn.addEventListener("pointerdown", down);
+    btn.addEventListener("pointerup", up);
+    btn.addEventListener("pointercancel", up);
+    btn.addEventListener("pointerleave", (e) => { if (e.buttons) up(); });
+    return;
+  }
+
+  /* ===== legacy WebSocket streaming mode (needs PROXY_URL) ===== */
+
+  const ensureSession = () => {
+    if (state.session && !state.session.destroyed) return Promise.resolve(state.session);
+    return new Promise((resolve, reject) => {
+      const cfg = state.cfg;
+      const session = new TranslateSession({
+        cfg, targetLang: dstLang,
+        onStatus: (s) => {
+          if (s === "ready") { status(t.ready); resolve(session); }
+          else if (s === "connecting") status(t.connecting);
+          else if (s === "disconnected" || s === "reconnecting") status(t.disconnected);
+        },
+        onError: (msg) => { status(msg, true); reject(new Error(msg)); },
+        onSource: (seg) => renderSegment(seg, "src"),
+        onTranslation: (seg) => renderSegment(seg, "trans"),
+        onFinalSource: (seg) => recordTranscript(seg, "src"),
+        onFinalTranslation: (seg) => recordTranscript(seg, "trans"),
+        onAudio: (bytes) => state.player.play(bytes)
+      });
+      state.session = session;
+      session.connect();
+      setTimeout(() => { if (session.state !== "ready" && session.state !== "idle") status(t.connecting); }, 1500);
+    });
+  };
+
+  const down = async (e) => {
+    e.preventDefault();
+    state.player.unlock(); // iOS: unlock audio on gesture
+    btn.classList.add("pressed");
+    const ok = await ensureSession().then((s) => s.startCapture()).catch(() => false);
+    if (!ok) { btn.classList.remove("pressed"); }
+    else { hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
+  };
+  const up = () => {
+    btn.classList.remove("pressed");
+    hint.textContent = "";
+    if (state.session) state.session.stopCapture();
+    statusLive("");
+  };
+  btn.addEventListener("pointerdown", down);
+  btn.addEventListener("pointerup", up);
+  btn.addEventListener("pointercancel", up);
+  btn.addEventListener("pointerleave", (e) => { if (e.buttons) up(); });
+}
+
+/* ---------- transcript rendering ---------- */
+function renderSegment(seg, kind) {
+  let box = state.segEls.get(seg);
+  if (!box) {
+    box = el("div", "seg");
+    box.srcEl = el("div", "seg-src");
+    box.transEl = el("div", "seg-trans");
+    box.appendChild(box.srcEl); box.appendChild(box.transEl);
+    $("transcript").appendChild(box);
+    state.segEls.set(seg, box);
+    $("transcript").scrollTop = $("transcript").scrollHeight;
+  }
+  const isHost = state.side === "host";
+  const srcText = seg.finalSrc || (seg.srcText + (seg.stash ? "" : "")) || "…";
+  const transText = seg.finalTrans || seg.transText || "…";
+  box.srcEl.innerHTML = `<span class="who">${isHost ? "EN" : "中文"}</span> ${esc(srcText)}${seg.stash ? "" : ""}`;
+  box.transEl.innerHTML = `<span class="who">${isHost ? "中文" : "EN"}</span> ${esc(transText)}`;
+}
+
+function recordTranscript(seg, kind) {
+  // keep a clean record once both sides known
+  state.transcript.push({ seg, src: seg.finalSrc, trans: seg.finalTrans });
+}
+
+/* ---------- status & toast ---------- */
+function status(msg, isErr) {
+  const b = $("status-bar");
+  b.textContent = msg;
+  b.className = "status" + (isErr ? " err" : "");
+}
+function statusLive(msg) { $("live-indicator").textContent = msg; }
+let toastTimer = null;
+function toast(msg) {
+  const b = $("toast"); b.textContent = msg; b.className = "toast show";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (b.className = "toast"), 2200);
+}
+
+/* ---------- phrases (offline fallback) ---------- */
+function speakText(text, lang) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = lang === "zh" ? "zh-CN" : "en-US";
+    const voices = speechSynthesis.getVoices();
+    const v = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(lang === "zh" ? "zh" : "en"));
+    if (v) u.voice = v;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+  } catch (e) { toast("TTS unavailable"); }
+}
+function buildPhrases(panel, phrases, speakLang) {
+  panel.innerHTML = "";
+  (phrases || []).forEach((p) => {
+    const text = speakLang === "zh" ? p.zh : p.en;
+    const sub = speakLang === "zh" ? p.en : p.zh;
+    const b = el("button", "phrase-btn");
+    b.innerHTML = `<div class="phrase-main">${esc(text)}</div><div class="phrase-sub">${esc(sub)}</div>`;
+    b.onclick = () => { state.player.unlock(); speakText(text, speakLang); };
+    panel.appendChild(b);
+  });
+}
+
+/* ---------- end call + summary ---------- */
+async function endCall() {
+  const t = state.t;
+  if (state.session) { state.session.finish(); state.session = null; }
+  $("btn-end").disabled = true;
+  status(t.connecting);
+
+  // build transcript text
+  const lines = [];
+  state.segEls.forEach((box, seg) => {
+    const src = seg.finalSrc || seg.srcText, trans = seg.finalTrans || seg.transText;
+    if (src) lines.push(`${state.side === "host" ? "Me (EN)" : "Recruiter (ZH)"}: ${src}`);
+    if (trans) lines.push(`Translated: ${trans}`);
+  });
+  const transcriptText = lines.join("\n");
+
+  // summary via chat completions
+  let summary = "";
+  try {
+    summary = await fetchSummary(transcriptText);
+  } catch (e) {
+    summary = (state.side === "host" ? "Summary unavailable: " : "总结生成失败：") + e.message;
+  }
+  state.summaryText = summary;
+
+  if (state.side === "host") showHostSummary(summary, transcriptText);
+  else showGuestSummary(summary, transcriptText);
+}
+
+async function fetchSummary(transcriptText) {
+  const cfg = state.cfg;
+  const isHost = state.side === "host";
+  const sys = isHost
+    ? "You are an assistant helping a candidate review a job-fair conversation. Given the bilingual transcript (candidate spoke English, recruiter spoke Chinese), produce: (1) what the recruiter asked/said, (2) positions and topics discussed, (3) candidate's strong points that landed, (4) follow-up action items. Be concise, use bullet points, bilingual headings OK."
+    : "请根据以下中英双语对话记录，为招聘方生成简短总结：讨论了哪些话题、应聘者的优势、后续安排。用要点列出。";
+  const resp = await fetch(`https://${cfg.WORKSPACE_ID}.${cfg.REGION_HOST}/compatible-mode/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + cfg.API_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: cfg.SUMMARY_MODEL,
+      messages: [
+        { role: "system", content: sys },
+        { role: "user", content: "Transcript:\n" + transcriptText }
+      ],
+      max_tokens: 800
+    })
+  });
+  if (!resp.ok) throw new Error("HTTP " + resp.status);
+  const data = await resp.json();
+  return data.choices[0].message.content;
+}
+
+function showHostSummary(summary, transcriptText) {
+  const t = state.t;
+  $("t-summary-title").textContent = t.summaryTitle;
+  $("summary-body").textContent = summary;
+  $("t-email-label").textContent = t.emailPlaceholder;
+  $("btn-email").textContent = "✉ " + t.sendEmail;
+  $("t-transcript-title").textContent = t.transcript;
+  $("transcript-full").textContent = transcriptText || "(empty)";
+  $("btn-newcall").textContent = "+ " + t.newCall;
+  $("btn-copy-summary").textContent = t.copied.includes("Copied") ? "Copy" : "复制";
+
+  $("btn-copy-summary").onclick = () => { navigator.clipboard && navigator.clipboard.writeText(summary + "\n\n" + transcriptText); toast(t.copied); };
+
+  $("btn-email").onclick = async () => {
+    const email = $("input-email").value.trim();
+    if (!email || !email.includes("@")) { toast("Enter a valid email"); return; }
+    $("btn-email").disabled = true;
+    const bodyText = `${summary}\n\n--- Full transcript ---\n${transcriptText}`;
+    try {
+      const r = await fetch(`https://formsubmit.co/ajax/${encodeURIComponent(email)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          name: state.name || "JobFair Candidate",
+          email: "noreply@jobfair.app",
+          subject: `Conversation summary — ${state.name || "Candidate"}`,
+          message: bodyText
+        })
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      toast("✓ Sent to " + email);
+    } catch (e) {
+      // fallback: mailto
+      const mailto = `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent("Conversation summary — " + (state.name || "Candidate"))}&body=${encodeURIComponent(bodyText.slice(0, 1800))}`;
+      window.location.href = mailto;
+    } finally { $("btn-email").disabled = false; }
+  };
+
+  $("btn-newcall").onclick = () => { location.href = location.pathname; };
+  showScreen("summary");
+}
+
+function showGuestSummary(summary, transcriptText) {
+  const t = state.t;
+  $("t-gs-title").textContent = t.summaryTitle;
+  $("gs-summary").textContent = summary;
+  $("t-contact-title").textContent = t.yourInfo;
+  $("label-cname").textContent = t.name;
+  $("label-ccompany").textContent = t.company;
+  $("label-cemail").textContent = t.email;
+  $("label-cwechat").textContent = t.wechat;
+  $("btn-makeqr").textContent = t.makeQr;
+  $("t-qr-hint").textContent = t.qrHint;
+  $("btn-makeqr").onclick = () => {
+    const info = {
+      name: $("input-cname").value.trim(),
+      company: $("input-ccompany").value.trim(),
+      email: $("input-cemail").value.trim(),
+      wechat: $("input-cwechat").value.trim()
+    };
+    const box = $("contact-qr"); box.innerHTML = "";
+    new QRCode(box, { text: JSON.stringify(info), width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
+    $("contact-qr-wrap").classList.remove("hidden");
+  };
+  showScreen("guest-summary");
+}
+
+/* ---------- boot ---------- */
+window.addEventListener("DOMContentLoaded", initLobby);
+if ("speechSynthesis" in window) speechSynthesis.getVoices(); // warm the voice list
