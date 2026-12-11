@@ -34,7 +34,9 @@ const CONFIG = {
    * "turns":  bulletproof fallback — hold to talk, release, one HTTPS call
    *           returns translated text + speech. No relay needed at all.
    * "live":   legacy WebSocket streaming via PROXY_URL. */
-  MODE: "webrtc",
+  MODE: "turns", // "turns" works everywhere instantly (recommended for the fair);
+                 // "webrtc" needs a signaling relay (same-origin serve.mjs or
+                 // SIGNALING_URL worker) — config.local.js sets it for local dev.
   SIGNALING_URL: "", // e.g. "https://jobfair-translate.your-account.workers.dev" —
                      // relays WebRTC signaling AND chat (turns mode + summary),
                      // so the API key never reaches any browser. Empty = same-origin relay (local dev).

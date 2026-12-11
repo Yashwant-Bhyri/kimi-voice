@@ -583,6 +583,11 @@ class TurnSession {
 
   /* ---------- turn submission ---------- */
   static transPrompt(srcLang, targetLang, nameZh) {
+    if (srcLang === "auto") {
+      return "You are a professional bidirectional interpreter at a job fair, translating between English and Chinese for two people sharing one phone. " +
+        "Detect the language of the user's speech: if English, output ONLY the Simplified Chinese translation; if Chinese, output ONLY the English translation. " +
+        "Spoken-style and concise — it will be read aloud immediately. Output nothing else.";
+    }
     if (srcLang === "en") {
       return "You are a professional simultaneous interpreter at a job fair" + (nameZh ? ` helping a candidate named ${nameZh}` : "") +
         `. Translate the user's English speech into natural, spoken-style Simplified Chinese. Output ONLY the Chinese translation, nothing else. Keep it concise — it will be read aloud.`;
@@ -683,12 +688,15 @@ class TurnSession {
 
   async streamTranscript(wav, seg) {
     const b64 = b64encodeBytes(wav);
+    const asrPrompt = this.opts.sourceLang === "auto"
+      ? "Transcribe the user's speech VERBATIM in whichever language it is spoken (English or Chinese). Output only the transcript, no commentary."
+      : this.opts.sourceLang === "en"
+        ? "Transcribe the user's English speech VERBATIM. Output only the transcript, no commentary."
+        : "请逐字转写用户的中文讲话，只输出转写文本，不要任何评论。";
     const payload = {
-      model: "qwen3.8-omni-flash",
+      model: this.cfg.TURN_MODEL,
       messages: [
-        { role: "system", content: this.opts.sourceLang === "en"
-          ? "Transcribe the user's English speech VERBATIM. Output only the transcript, no commentary."
-          : "请逐字转写用户的中文讲话，只输出转写文本，不要任何评论。" },
+        { role: "system", content: asrPrompt },
         { role: "user", content: [{ type: "input_audio", "input_audio": { data: "data:;base64," + b64, format: "wav" } }] }
       ],
       modalities: ["text"],
@@ -982,6 +990,7 @@ const I18N = {
 
 let state = {
   side: "host",
+  interpreter: false,
   room: null,
   cfg: getConfig(),
   t: I18N.host,
@@ -1015,6 +1024,7 @@ function initLobby() {
   if ($("input-signaling")) $("input-signaling").value = saved.SIGNALING_URL || "";
   if ($("select-mode")) $("select-mode").value = saved.MODE || "webrtc";
   $("btn-start").onclick = startHost;
+  $("btn-interpreter").onclick = startInterpreter;
   $("btn-settings").onclick = () => $("settings-panel").classList.toggle("hidden");
   $("btn-save-settings").onclick = () => {
     saveOverrides({
@@ -1039,6 +1049,20 @@ function initLobby() {
   } else {
     showScreen("lobby");
   }
+}
+
+function startInterpreter() {
+  state.cfg = getConfig();
+  if (!state.cfg.API_KEY && !state.cfg.SIGNALING_URL) {
+    toast("No API key — open ⚙ API settings and paste it first (stored only in this browser)");
+    $("settings-panel").classList.remove("hidden");
+    return;
+  }
+  // One phone on the table between candidate and recruiter — both speak into it.
+  state.side = "host";
+  state.interpreter = true;
+  initHostLive();
+  showScreen("live");
 }
 
 function startHost() {
@@ -1081,12 +1105,17 @@ function liveCommonLabels(t, isGuest) {
 function initHostLive() {
   const t = state.t;
   liveCommonLabels(t, false);
-  $("live-title").textContent = `${t.title} — ${state.name || ""}`;
+  $("live-title").textContent = state.interpreter
+    ? `${t.title} — 🎙 Interpreter / 同声传译`
+    : `${t.title} — ${state.name || ""}`;
+  $("btn-resume").style.display = state.interpreter ? "none" : "";
   buildPhrases($("phrases-panel"), state.cfg.PHRASES, "zh");
   $("btn-phrases").onclick = () => $("phrases-panel").classList.toggle("hidden");
   $("btn-end").onclick = endCall;
-  setupTalkButton($("talk-btn"), $("talk-hint"), "en", "zh");
-  status(t.connecting);
+  setupTalkButton($("talk-btn"), $("talk-hint"),
+    state.interpreter ? "auto" : "en",
+    state.interpreter ? "auto" : "zh");
+  status(state.interpreter ? t.ready : t.connecting);
 }
 
 function initGuestLive() {
@@ -1267,10 +1296,13 @@ function renderSegment(seg, kind) {
     $("transcript").scrollTop = $("transcript").scrollHeight;
   }
   const isHost = state.side === "host";
+  const who = state.interpreter
+    ? { src: "🎤", trans: "⇄" }
+    : isHost ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" };
   const srcText = seg.finalSrc || (seg.srcText + (seg.stash ? "" : "")) || "…";
   const transText = seg.finalTrans || seg.transText || "…";
-  box.srcEl.innerHTML = `<span class="who">${isHost ? "EN" : "中文"}</span> ${esc(srcText)}${seg.stash ? "" : ""}`;
-  box.transEl.innerHTML = `<span class="who">${isHost ? "中文" : "EN"}</span> ${esc(transText)}`;
+  box.srcEl.innerHTML = `<span class="who">${who.src}</span> ${esc(srcText)}${seg.stash ? "" : ""}`;
+  box.transEl.innerHTML = `<span class="who">${who.trans}</span> ${esc(transText)}`;
 }
 
 function recordTranscript(seg, kind) {
