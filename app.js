@@ -72,7 +72,9 @@ async function chatFetch(cfg, payload) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
-    if (resp.status === 404) return direct(); // static host — no relay
+    // GitHub Pages answers POSTs to unknown paths with 405 (serve.mjs with
+    // 404, some hosts 501) — all mean "no relay here".
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) return direct();
     return resp;
   } catch (e) {
     if (e instanceof TypeError) return direct(); // no relay / network error
