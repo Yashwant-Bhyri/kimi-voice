@@ -44,6 +44,13 @@ const CONFIG = {
   /* --- WebSocket proxy (only used by legacy "live" mode) --- */
   PROXY_URL: "",
 
+  /* --- Phone-to-phone bridge (Alibaba Function Compute — see bridge-aliyun.js)
+   * Paste your FC HTTP trigger URL here (or in ⚙ settings) and every translated
+   * turn (text + voice) is delivered to the OTHER phone in the room:
+   * the recruiter hears Chinese on THEIR phone, you hear English on YOURS.
+   * Empty = each phone only plays its own translations locally. */
+  BRIDGE_URL: "",
+
   /* --- Voice --- */
   VOICE: "Tina",                 // output voice when voice clone is off
   ENABLE_VOICE_CLONE: false,     // clone YOUR voice into the translated speech

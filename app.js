@@ -152,6 +152,71 @@ registerProcessor("jft-capturer", JFTCapturer);
 `;
 
 /* ============================================================
+ * Phone-to-phone bridge client (Alibaba Function Compute relay).
+ * Both sides poll /wait on the room code; translated turns are pushed
+ * via /send so the OTHER phone plays the translation voice.
+ * ============================================================ */
+class BridgeClient {
+  constructor(cfg, room, me, onMessage) {
+    this.url = (cfg.BRIDGE_URL || "").replace(/\/+$/, "");
+    this.room = room;
+    this.me = me;
+    this.onMessage = onMessage;
+    this.after = -1;
+    this.dead = false;
+  }
+  start() { if (!this.url) return false; this.poll(); return true; }
+  stop() { this.dead = true; }
+  send(kind, obj) {
+    if (!this.url || this.dead) return;
+    fetch(this.url + "/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ room: this.room, from: this.me, kind }, obj))
+    }).catch(() => {}); // fire and forget — local playback never depends on the bridge
+  }
+  async poll() {
+    while (!this.dead) {
+      try {
+        const r = await fetch(`${this.url}/wait?room=${encodeURIComponent(this.room)}&after=${this.after}`);
+        if (!r.ok) throw new Error("http " + r.status);
+        const d = await r.json();
+        for (const m of d.msgs || []) {
+          this.after = Math.max(this.after, m.n);
+          if (m.from !== this.me) this.onMessage(m);
+        }
+      } catch (e) {
+        await new Promise((res) => setTimeout(res, 2000)); // bridge down — backoff gently
+      }
+    }
+  }
+}
+
+function onBridgeMessage(m) {
+  if (m.kind === "audio" && m.audioB64) {
+    state.player.unlock();
+    state.player.play(b64decodeToBytes(m.audioB64));
+    return;
+  }
+  if (m.kind === "text" && (m.text || m.srcText)) {
+    const seg = { srcText: "", stash: "", transText: "", transStash: "",
+      finalSrc: m.srcText || "", finalTrans: m.text || "", live: false };
+    renderSegment(seg, "src");
+    renderSegment(seg, "trans");
+    recordTranscript(seg, "src");
+    recordTranscript(seg, "trans");
+  }
+}
+
+function startBridge() {
+  if (state.bridge) { state.bridge.stop(); state.bridge = null; }
+  if (!state.cfg.BRIDGE_URL || !state.room) return;
+  state.player.unlock(); // gesture context (join/start click) — audio must be unlocked for remote playback
+  state.bridge = new BridgeClient(state.cfg, state.room, state.side, onBridgeMessage);
+  state.bridge.start();
+}
+
+/* ============================================================
  * PCM16 24kHz playback queue
  * ============================================================ */
 class PCMPlayer {
@@ -995,6 +1060,7 @@ let state = {
   cfg: getConfig(),
   t: I18N.host,
   session: null,
+  bridge: null,
   player: new PCMPlayer(),
   segEls: new Map(),
   transcript: [], // {role:'me'|'them', source, translation}
@@ -1019,10 +1085,11 @@ function initLobby() {
   const saved = state.cfg;
   $("input-name").value = localStorage.getItem("jft_name") || saved.CANDIDATE_NAME || "";
   $("input-key").value = saved.API_KEY || "";
+  if ($("input-bridge")) $("input-bridge").value = saved.BRIDGE_URL || "";
   $("input-model").value = saved.LIVE_MODEL || "";
   $("input-proxy").value = saved.PROXY_URL || "";
   if ($("input-signaling")) $("input-signaling").value = saved.SIGNALING_URL || "";
-  if ($("select-mode")) $("select-mode").value = saved.MODE || "webrtc";
+  if ($("select-mode")) $("select-mode").value = saved.MODE || "turns";
   $("btn-start").onclick = startHost;
   $("btn-interpreter").onclick = startInterpreter;
   $("btn-settings").onclick = () => $("settings-panel").classList.toggle("hidden");
@@ -1032,7 +1099,8 @@ function initLobby() {
       LIVE_MODEL: $("input-model").value.trim(),
       PROXY_URL: $("input-proxy").value.trim(),
       SIGNALING_URL: $("input-signaling") ? $("input-signaling").value.trim() : "",
-      MODE: $("select-mode") ? $("select-mode").value : "webrtc"
+      BRIDGE_URL: $("input-bridge") ? $("input-bridge").value.trim() : "",
+      MODE: $("select-mode") ? $("select-mode").value : "turns"
     });
     state.cfg = getConfig();
     $("settings-panel").classList.add("hidden");
@@ -1115,6 +1183,7 @@ function initHostLive() {
   setupTalkButton($("talk-btn"), $("talk-hint"),
     state.interpreter ? "auto" : "en",
     state.interpreter ? "auto" : "zh");
+  startBridge();
   status(state.interpreter ? t.ready : t.connecting);
 }
 
@@ -1126,9 +1195,13 @@ function initGuestLive() {
   $("btn-gj-join").textContent = t.join;
   // guest-side key entry (static hosts have no relay — each phone needs the key once)
   $("input-gj-key").value = state.cfg.API_KEY || "";
+  if ($("input-gj-bridge")) $("input-gj-bridge").value = state.cfg.BRIDGE_URL || "";
   $("btn-gj-settings").onclick = () => $("gj-settings-panel").classList.toggle("hidden");
   $("btn-gj-save-key").onclick = () => {
-    saveOverrides({ API_KEY: $("input-gj-key").value.trim() });
+    saveOverrides({
+      API_KEY: $("input-gj-key").value.trim(),
+      BRIDGE_URL: $("input-gj-bridge") ? $("input-gj-bridge").value.trim() : ""
+    });
     state.cfg = getConfig();
     $("gj-settings-panel").classList.add("hidden");
     toast("已保存 / Saved");
@@ -1145,6 +1218,7 @@ function initGuestLive() {
     $("btn-phrases").onclick = () => $("phrases-panel").classList.toggle("hidden");
     $("btn-end").onclick = endCall;
     setupTalkButton($("talk-btn"), $("talk-hint"), "zh", "en");
+    startBridge();
     status(t.connecting);
     showScreen("live");
   };
@@ -1165,8 +1239,16 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
       onError: (msg) => status(msg, true),
       onSeg: (seg) => { renderSegment(seg, "src"); renderSegment(seg, "trans"); },
       onFinalSource: (seg) => recordTranscript(seg, "src"),
-      onFinalTranslation: (seg) => recordTranscript(seg, "trans"),
-      onAudio: (bytes) => state.player.play(bytes),
+      onFinalTranslation: (seg) => {
+        recordTranscript(seg, "trans");
+        if (state.bridge && seg.finalTrans) {
+          state.bridge.send("text", { srcText: seg.finalSrc || "", text: seg.finalTrans });
+        }
+      },
+      onAudio: (bytes) => {
+        state.player.play(bytes);
+        if (state.bridge) state.bridge.send("audio", { audioB64: b64encodeBytes(bytes) });
+      },
       onBusy: (b) => {
         btn.disabled = b;
         btn.classList.toggle("pressed", false);
@@ -1352,6 +1434,7 @@ function buildPhrases(panel, phrases, speakLang) {
 async function endCall() {
   const t = state.t;
   if (state.session) { state.session.finish(); state.session = null; }
+  if (state.bridge) { state.bridge.stop(); state.bridge = null; }
   $("btn-end").disabled = true;
   status(t.connecting);
 

@@ -110,6 +110,8 @@
     <div id="settings-panel" class="hidden">
       <label for="input-key">DashScope API Key</label>
       <input type="text" id="input-key" autocomplete="off">
+      <label for="input-bridge">Bridge URL (phone-to-phone / 手机互通， optional)</label>
+      <input type="text" id="input-bridge" placeholder="https://xxx.cn-beijing.fcapp.run">
       <label for="input-model">LiveTranslate model</label>
       <input type="text" id="input-model">
       <label for="select-mode">Mode / 模式</label>
@@ -199,6 +201,8 @@
     <div id="gj-settings-panel" class="hidden">
       <label for="input-gj-key">DashScope API Key</label>
       <input type="text" id="input-gj-key" autocomplete="off">
+      <label for="input-gj-bridge">Bridge URL（手机互通，可选）</label>
+      <input type="text" id="input-gj-bridge" placeholder="https://xxx.cn-beijing.fcapp.run">
       <button class="btn secondary" id="btn-gj-save-key">保存</button>
       <div class="sub" style="margin-top:6px">仅保存在本机浏览器，不会上传。</div>
     </div>
@@ -230,9 +234,9 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="libs/qrcode.min.js"></script>
-<script src="config.js"></script>
-<script src="config.local.js"></script><!-- gitignored local secrets; 404s harmlessly on Pages -->
-<script src="app.js"></script>
+<script src="libs/qrcode.min.js?v=20261212b"></script>
+<script src="config.js?v=20261212b"></script>
+<script src="config.local.js?v=20261212b"></script><!-- gitignored local secrets; 404s harmlessly on Pages -->
+<script src="app.js?v=20261212b"></script>
 </body>
 </html>
