@@ -29,6 +29,29 @@ function b64decodeToBytes(b64) {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
 }
+function floatToPcm16(f32) {
+  const out = new Uint8Array(f32.length * 2);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < f32.length; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
+    dv.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return out;
+}
+
+/* AudioWorklet that taps the model's remote track: forwards Float32 frames to
+ * the main thread so the translation voice can be shipped to the OTHER phone
+ * (never played locally). Zero-gain output connection keeps the graph pulling. */
+const TAP_WORKLET_SRC = `
+class JftTap extends AudioWorkletProcessor {
+  process(inputs) {
+    const inp = inputs[0];
+    if (inp && inp[0] && inp[0].length) this.port.postMessage(inp[0].slice(0));
+    return true;
+  }
+}
+registerProcessor("jft-tap", JftTap);
+`;
 
 /* ---------- effective config (localStorage overrides) ---------- */
 const LS_KEY = "jft_config";
@@ -204,6 +227,8 @@ class BridgeClient {
  * "barge" message tells the other phone to stop playing YOUR translation. */
 function bargeFloor() {
   if (state.player) state.player.discard();
+  // Ignore bridge audio that was already in flight when we grabbed the floor.
+  state.audioSuppressedUntil = Date.now() + 1500;
   // Sentinel text instead of a dedicated kind: the deployed bridge accepts
   // text/audio/bye only; "__barge__" is intercepted below and never rendered.
   if (state.bridge) state.bridge.send("text", { text: "__barge__", srcText: "" });
@@ -212,9 +237,11 @@ function bargeFloor() {
 function onBridgeMessage(m) {
   if (m.kind === "barge" || (m.kind === "text" && m.text === "__barge__")) {
     if (state.player) state.player.discard();
+    state.audioSuppressedUntil = Date.now() + 1500;
     return;
   }
   if (m.kind === "audio" && m.audioB64) {
+    if (Date.now() < state.audioSuppressedUntil) return; // interrupted — stay silent
     state.player.unlock();
     state.player.play(b64decodeToBytes(m.audioB64));
     return;
@@ -306,6 +333,46 @@ class PCMPlayer {
   reset() { if (this.ctx) this.nextTime = this.ctx.currentTime + 0.2; }
 }
 
+/* Model-specific session.update payload. The 3.5 and 3.8 livetranslate
+ * realtime models accept DIFFERENT field sets (the gateway validates and
+ * rejects unknown params), so build the right shape per model:
+ *  - 3.5: modalities / voice / input_audio_transcription / turn_detection
+ *  - 3.8: input_modalities / output_modalities / audio.{input,output};
+ *         ASR is always-on and free, input_audio_transcription not accepted.
+ * Docs: https://help.aliyun.com/zh/model-studio/live-translator-client-events
+ * NOTE: neither model accepts a free-text system prompt ("instructions");
+ * inject context via translation.corpus (HOTWORDS) instead. */
+function buildLiveSessionUpdate(cfg, targetLang) {
+  const phrases = Object.keys(cfg.HOTWORDS || {});
+  const voice = cfg.ENABLE_VOICE_CLONE ? "default" : (cfg.VOICE || "Tina");
+  if ((cfg.LIVE_MODEL || "").indexOf("3.8") !== -1) {
+    const session = {
+      input_modalities: ["audio"],
+      output_modalities: ["text", "audio"],
+      audio: { input: {}, output: { voice } },
+      translation: { language: targetLang }
+    };
+    if (cfg.ENABLE_VOICE_CLONE) {
+      session.enable_voice_clone = true;
+      session.voice_clone_options = { frequency: cfg.VOICE_CLONE_FREQUENCY };
+    }
+    if (phrases.length) session.translation.corpus = { phrases: cfg.HOTWORDS };
+    return session;
+  }
+  const session = {
+    modalities: ["text", "audio"],
+    translation: { language: targetLang },
+    input_audio_transcription: { model: cfg.ASR_MODEL },
+    voice
+  };
+  if (cfg.ENABLE_VOICE_CLONE) {
+    session.enable_voice_clone = true;
+    session.voice_clone_options = { frequency: cfg.VOICE_CLONE_FREQUENCY };
+  }
+  if (phrases.length) session.translation.corpus = { phrases: cfg.HOTWORDS };
+  return session;
+}
+
 /* ============================================================
  * WebRTC streaming session (the "on the fly" mode)
  * Browser-native WebRTC to Qwen-LiveTranslate-Realtime:
@@ -327,6 +394,7 @@ class WebRTCSession {
     this.sessionCreated = false; this.channelOpen = false; this.updateSent = false;
     this.localStream = null; this.trackAttached = false;
     this.audioEl = null;
+    this.tapCtx = null; this.tapMod = null; this.tapSrc = null; this.tapNode = null;
     this.segments = []; this.srcByItem = new Map();
     this.reconnectAttempts = 0;
   }
@@ -353,6 +421,11 @@ class WebRTCSession {
     this.bindChannel(pc.createDataChannel("oai-events"));
     pc.ontrack = ({ track }) => {
       if (track.kind !== "audio") return;
+      // The translation voice belongs on the OTHER phone: tap the model's
+      // remote track, convert to PCM16 and ship it over the phone-to-phone
+      // bridge. This phone only shows the transcript text.
+      if (this.cfg.BRIDGE_URL && state.bridge) { this.attachTap(track); return; }
+      // No bridge (standalone dev): fall back to local playback.
       const a = this.ensureAudioEl();
       if (a.src) { a.removeAttribute("src"); a.load(); } // clear the unlock beep
       a.srcObject = new MediaStream([track]);
@@ -456,6 +529,62 @@ class WebRTCSession {
     return this.audioEl;
   }
 
+  /* ---- remote-track tap: model audio -> PCM16 -> bridge -> other phone ---- */
+  ensureTapModule() {
+    if (!this.tapMod) {
+      this.tapMod = (async () => {
+        if (!this.tapCtx) {
+          try { this.tapCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 }); }
+          catch (e) { this.tapCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+        }
+        if (this.tapCtx.state === "suspended") this.tapCtx.resume().catch(() => {});
+        const blob = new Blob([TAP_WORKLET_SRC], { type: "application/javascript" });
+        await this.tapCtx.audioWorklet.addModule(URL.createObjectURL(blob));
+      })();
+    }
+    return this.tapMod;
+  }
+  async attachTap(track) {
+    try {
+      await this.ensureTapModule();
+      if (this.destroyed) return;
+      this.stopTap();
+      const src = this.tapCtx.createMediaStreamSource(new MediaStream([track]));
+      const node = new AudioWorkletNode(this.tapCtx, "jft-tap");
+      const mute = this.tapCtx.createGain();
+      mute.gain.value = 0; // never audible locally — transport only
+      src.connect(node); node.connect(mute); mute.connect(this.tapCtx.destination);
+      this.tapSrc = src; this.tapNode = node;
+      let q = []; let timer = null;
+      const flush = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (!q.length) return;
+        let total = 0; for (const c of q) total += c.length;
+        const all = new Float32Array(total); let off = 0;
+        for (const c of q) { all.set(c, off); off += c.length; }
+        q = [];
+        if (state.bridge) state.bridge.send("audio", { audioB64: b64encodeBytes(floatToPcm16(all)) });
+      };
+      this._tapFlush = flush;
+      node.port.onmessage = (ev) => {
+        q.push(ev.data);
+        if (!timer) timer = setTimeout(flush, 280); // ~3.5 msgs/s, gapless on the far side
+      };
+    } catch (e) {
+      // Tap unavailable — fall back to local playback so the call still works.
+      try {
+        const a = this.ensureAudioEl();
+        a.srcObject = new MediaStream([track]);
+        a.play().catch(() => {});
+      } catch (e2) {}
+    }
+  }
+  stopTap() {
+    if (this._tapFlush) { try { this._tapFlush(); } catch (e) {} this._tapFlush = null; }
+    if (this.tapNode) { try { this.tapNode.port.onmessage = null; this.tapNode.disconnect(); } catch (e) {} this.tapNode = null; }
+    if (this.tapSrc) { try { this.tapSrc.disconnect(); } catch (e) {} this.tapSrc = null; }
+  }
+
   /* Unlock media playback inside a trusted user gesture (iOS Safari blocks
    * any play() that isn't descended from one). Call from pointerdown. */
   unlockAudio() {
@@ -496,21 +625,8 @@ class WebRTCSession {
   maybeInitModel() {
     if (this.destroyed || this.updateSent || !this.sessionCreated || !this.channelOpen ||
         !this.pc || this.pc.connectionState !== "connected") return;
-    const cfg = this.cfg;
-    const session = {
-      modalities: ["text", "audio"],
-      translation: { language: this.opts.targetLang },
-      input_audio_transcription: { model: cfg.ASR_MODEL },
-      voice: cfg.ENABLE_VOICE_CLONE ? "default" : (cfg.VOICE || "Tina")
-    };
-    if (cfg.ENABLE_VOICE_CLONE) {
-      session.enable_voice_clone = true;
-      session.voice_clone_options = { frequency: cfg.VOICE_CLONE_FREQUENCY };
-    }
-    const phrases = Object.keys(cfg.HOTWORDS || {});
-    if (phrases.length) session.translation.corpus = { phrases: cfg.HOTWORDS };
     this.updateSent = true;
-    this.sendModelEvent({ type: "session.update", session });
+    this.sendModelEvent({ type: "session.update", session: buildLiveSessionUpdate(this.cfg, this.opts.targetLang) });
   }
 
   onModelEvent(ev, channel) {
@@ -616,6 +732,8 @@ class WebRTCSession {
   }
 
   teardown() {
+    this.stopTap();
+    if (this.tapCtx) { this.tapCtx.close().catch(() => {}); this.tapCtx = null; this.tapMod = null; }
     if (this.localStream) { this.localStream.getTracks().forEach((t2) => t2.stop()); this.localStream = null; }
     this.channels.forEach((c) => { try { c.close(); } catch (e) {} });
     this.channels.clear();
@@ -1116,7 +1234,8 @@ let state = {
   segEls: new Map(),
   transcript: [], // {role:'me'|'them', source, translation}
   summaryText: "",
-  guestContact: null
+  guestContact: null,
+  audioSuppressedUntil: 0 // barge-in: ignore in-flight bridge audio briefly
 };
 
 /* ---------- screen switching ---------- */
@@ -1312,7 +1431,9 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
         }
       },
       onAudio: (bytes) => {
-        state.player.play(bytes); // local playback is already gapless
+        // No local playback: the translation voice belongs on the OTHER
+        // phone — the transcript text stays here. (Local playback used to
+        // make the speaker hear their own words interpreted.)
         // Remote playback used to break because each TTS chunk crossed the
         // network alone (17 roundtrips per sentence over cellular = jitter).
         // Merge chunks into one bridge message so the other phone receives
@@ -1354,12 +1475,12 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
     return;
   }
 
-  /* ===== WebRTC streaming mode (default): streams translation on the fly ===== */
+  /* ===== WebRTC streaming mode (default): full-duplex simultaneous interpretation ===== */
   if (mode === "webrtc") {
     const session = new WebRTCSession({
       cfg: state.cfg, sourceLang: srcLang, targetLang: dstLang,
       onStatus: (s) => {
-        if (s === "ready") status(t.ready);
+        if (s === "ready") status(t.ready + (srcLang === "zh" ? " — 双方可直接对话" : " — both sides can talk freely"));
         else if (s === "connecting") status(t.connecting);
         else if (s === "disconnected" || s === "reconnecting") status(t.disconnected);
       },
@@ -1371,26 +1492,23 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
       onAudio: () => {}
     });
     state.session = session;
-    status(t.connecting);
 
-    const down = async (e) => {
+    // Full duplex: connect now and keep the mic attached for the WHOLE call —
+    // the model's server-side VAD segments turns. The button is an interrupt:
+    // it cuts the other side's translation playback on both phones.
+    btn.textContent = srcLang === "zh" ? "点按打断译音" : "Tap to interrupt";
+    session.unlockAudio(); // join click is a trusted gesture — unlock audio contexts
+    session.connect().then(() => session.startCapture()).then((ok) => {
+      if (!ok) status(srcLang === "zh" ? "麦克风不可用，请检查浏览器权限" : "Microphone unavailable — check browser permission", true);
+    }).catch(() => {});
+    const tap = (e) => {
       e.preventDefault();
-      session.unlockAudio(); // trusted gesture — unlock <audio> for translated speech
-      bargeFloor(); // take the floor: cut remote playback here AND on the other phone
-      session.destroyed = false; // allow reconnect attempts on a new press
-      const ok = await session.connect().then(() => session.startCapture()).catch(() => false);
-      if (ok) { btn.classList.add("pressed"); hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
+      session.unlockAudio();
+      session.destroyed = false;
+      if (session.state === "idle") session.connect().then(() => session.startCapture()).catch(() => {});
+      bargeFloor(); // cut remote playback here AND on the other phone
     };
-    const up = async () => {
-      btn.classList.remove("pressed");
-      hint.textContent = "";
-      await session.stopCapture();
-      statusLive("");
-    };
-    btn.addEventListener("pointerdown", down);
-    btn.addEventListener("pointerup", up);
-    btn.addEventListener("pointercancel", up);
-    btn.addEventListener("pointerleave", (e) => { if (e.buttons) up(); });
+    btn.addEventListener("pointerdown", tap);
     return;
   }
 
@@ -1542,10 +1660,16 @@ async function fetchSummary(transcriptText) {
   const sys = isHost
     ? "You are an assistant helping a candidate review a job-fair conversation. Given the bilingual transcript (candidate spoke English, recruiter spoke Chinese), produce: (1) what the recruiter asked/said, (2) positions and topics discussed, (3) candidate's strong points that landed, (4) follow-up action items. Be concise, use bullet points, bilingual headings OK."
     : "请根据以下中英双语对话记录，为招聘方生成简短总结：讨论了哪些话题、应聘者的优势、后续安排。用要点列出。";
+  // Candidate context: the live-translation model has no system-prompt
+  // channel, so the self-introduction is injected here instead — it makes the
+  // summary correctly attribute experience/projects mentioned in the chat.
+  let sysFull = sys;
+  if (cfg.CANDIDATE_NAME) sysFull += "\nCandidate name: " + cfg.CANDIDATE_NAME + ".";
+  if (cfg.LIVE_PROMPT) sysFull += "\nCandidate self-introduction (ground truth — use it to recognize and correctly describe the candidate's background, skills and projects):\n" + cfg.LIVE_PROMPT;
   const resp = await chatFetch(cfg, {
     model: cfg.SUMMARY_MODEL,
     messages: [
-      { role: "system", content: sys },
+      { role: "system", content: sysFull },
       { role: "user", content: "Transcript:\n" + transcriptText }
     ],
     max_tokens: 800

@@ -21,10 +21,22 @@ const CONFIG = {
   API_KEY: "",
 
   /* --- Models --- */
-  LIVE_MODEL: "qwen3.5-livetranslate-flash-realtime", // real-time interpretation
-  ASR_MODEL: "qwen3-asr-flash-realtime",              // source-language transcript
+  LIVE_MODEL: "qwen3.8-livetranslate-flash-realtime", // real-time interpretation (newest flash; ASR free/always-on)
+  ASR_MODEL: "qwen3-asr-flash-realtime",              // source-language transcript (3.5-model field)
   SUMMARY_MODEL: "qwen-plus",                         // post-call summary
   TURN_MODEL: "qwen3.5-omni-flash",                   // speech->speech translation (turns mode)
+
+  /* Your self-introduction, in plain text. The live-translation model has
+   * NO custom-prompt channel (verified against the Alibaba docs — only
+   * HOTWORDS/corpus context is accepted), so this is injected into the
+   * post-call SUMMARY model instead: it lets the summary correctly describe
+   * your background, skills and projects from what was said in the call.
+   * Keep it under ~300 words. Example below — replace with your own. */
+  LIVE_PROMPT: "",
+  // LIVE_PROMPT: "My name is Yash. I am a final-year software engineering
+  //   student from India studying at HKU. I build full-stack and AI products
+  //   (React/Node/Python, LLM integrations, browser extensions). I am looking
+  //   for new-grad software engineer roles starting June 2027.",
 
   /* --- Transport mode ---
    * "webrtc"  (default): streaming translation on the fly, browser-native

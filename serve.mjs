@@ -57,7 +57,7 @@ async function handleSignaling(req, res, url) {
     res.end("DASHSCOPE_API_KEY env var not set — cannot relay SDP.");
     return;
   }
-  const model = url.searchParams.get("model") || "qwen3.5-livetranslate-flash-realtime";
+  const model = url.searchParams.get("model") || "qwen3.8-livetranslate-flash-realtime";
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const offer = Buffer.concat(chunks);

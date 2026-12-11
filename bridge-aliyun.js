@@ -116,7 +116,7 @@ exports.handler = (req, res) => {
    * forward the client's own Authorization header (in this app the key
    * already lives client-side — it is pasted in ⚙ settings on each phone). */
   if ((path === "/realtime/sdp" || path === "/api/realtime/sdp") && req.method === "POST") {
-    const model = url.searchParams.get("model") || "qwen3.5-livetranslate-flash-realtime";
+    const model = url.searchParams.get("model") || "qwen3.8-livetranslate-flash-realtime";
     const workspace = process.env.DASHSCOPE_WORKSPACE || "ws-cbbjgfmuoxyif3sm";
     const regionHost = process.env.DASHSCOPE_REGION_HOST || "cn-beijing.maas.aliyuncs.com";
     const auth = process.env.DASHSCOPE_API_KEY
