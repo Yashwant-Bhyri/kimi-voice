@@ -1043,6 +1043,12 @@ function initLobby() {
 
 function startHost() {
   const name = $("input-name").value.trim() || "Candidate";
+  state.cfg = getConfig();
+  if (!state.cfg.API_KEY && !state.cfg.SIGNALING_URL) {
+    toast("No API key — open ⚙ API settings and paste it first (stored only in this browser)");
+    $("settings-panel").classList.remove("hidden");
+    return;
+  }
   localStorage.setItem("jft_name", name);
   state.name = name;
   saveOverrides({ API_KEY: $("input-key").value.trim(), LIVE_MODEL: $("input-model").value.trim() });
@@ -1089,7 +1095,21 @@ function initGuestLive() {
   $("gj-title").textContent = t.title;
   $("gj-sub").textContent = `${t.subtitle} · Room ${state.room}`;
   $("btn-gj-join").textContent = t.join;
+  // guest-side key entry (static hosts have no relay — each phone needs the key once)
+  $("input-gj-key").value = state.cfg.API_KEY || "";
+  $("btn-gj-settings").onclick = () => $("gj-settings-panel").classList.toggle("hidden");
+  $("btn-gj-save-key").onclick = () => {
+    saveOverrides({ API_KEY: $("input-gj-key").value.trim() });
+    state.cfg = getConfig();
+    $("gj-settings-panel").classList.add("hidden");
+    toast("已保存 / Saved");
+  };
   $("btn-gj-join").onclick = () => {
+    if (!state.cfg.API_KEY && !state.cfg.SIGNALING_URL) {
+      toast("请先在 ⚙ 设置 中粘贴 API Key / Please paste the API key in ⚙ settings first");
+      $("gj-settings-panel").classList.remove("hidden");
+      return;
+    }
     $("live-title").textContent = `${t.title} — ${state.cfg.CANDIDATE_NAME_ZH || state.cfg.CANDIDATE_NAME}`;
     liveCommonLabels(t, true);
     buildPhrases($("phrases-panel"), state.cfg.GUEST_PHRASES, "en");
