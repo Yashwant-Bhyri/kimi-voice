@@ -199,8 +199,10 @@ function onBridgeMessage(m) {
     return;
   }
   if (m.kind === "text" && (m.text || m.srcText)) {
+    // remote turns keep THEIR direction labels: host EN→中文, guest 中文→EN
     const seg = { srcText: "", stash: "", transText: "", transStash: "",
-      finalSrc: m.srcText || "", finalTrans: m.text || "", live: false };
+      finalSrc: m.srcText || "", finalTrans: m.text || "", live: false,
+      _who: m.from === "host" ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" } };
     renderSegment(seg, "src");
     renderSegment(seg, "trans");
     recordTranscript(seg, "src");
@@ -1378,9 +1380,9 @@ function renderSegment(seg, kind) {
     $("transcript").scrollTop = $("transcript").scrollHeight;
   }
   const isHost = state.side === "host";
-  const who = state.interpreter
+  const who = seg._who || (state.interpreter
     ? { src: "🎤", trans: "⇄" }
-    : isHost ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" };
+    : isHost ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" });
   const srcText = seg.finalSrc || (seg.srcText + (seg.stash ? "" : "")) || "…";
   const transText = seg.finalTrans || seg.transText || "…";
   box.srcEl.innerHTML = `<span class="who">${who.src}</span> ${esc(srcText)}${seg.stash ? "" : ""}`;
