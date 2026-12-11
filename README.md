@@ -47,20 +47,29 @@ model directly. Two working alternatives:
    app's ⚙ settings as **Signaling relay URL** (or set `SIGNALING_URL` in config.js).
 5. Open the site, Start Session → recruiter scans the QR.
 
+The worker now relays **both** the WebRTC signaling AND chat-completions
+(turns mode + post-call summary), so the API key stays server-side and nobody
+— including the recruiter's phone — ever sees or types it.
+
 (Or with Wrangler: `npx wrangler secret put DASHSCOPE_API_KEY` then `npx wrangler deploy`.)
 
 ### Option B — zero relay (turns mode only)
 
-Set `MODE: "turns"` in config.js (or in ⚙ settings). Deploy the folder anywhere
-static — including GitHub Pages — and it just works. Slightly turn-based instead
-of live streaming.
+Works on plain GitHub Pages with no worker. The app auto-falls-back to turns
+mode when no signaling relay answers. Because a static page can't hold a secret,
+**paste the API key once on each phone**: lobby → ⚙ API settings → paste → the
+key is stored only in that browser's localStorage (never in the repo).
 
 ### Local dev / laptop fallback at the fair
 
 ```bash
 cd jobfair-translator
-DASHSCOPE_API_KEY=sk-... npm run dev      # serves app + SDP relay on :7100
+cp config.local.example.js config.local.js   # then paste your key into it
+npm run dev      # serves app + SDP/chat relays on :7100; key stays server-side
 ```
+
+`config.local.js` is gitignored — it overrides `config.js` for your machine
+only, and `serve.mjs` reads it so the browser never touches the key.
 
 ## Features
 
@@ -79,7 +88,9 @@ DASHSCOPE_API_KEY=sk-... npm run dev      # serves app + SDP relay on :7100
 
 ## Job-fair checklist
 
-1. Edit `config.js`: your name, `HOTWORDS` with your Chinese name, real API key if rotating.
+1. Edit `config.js`: your name, `HOTWORDS` with your Chinese name.
+   Keep `API_KEY` **empty** in the committed copy — supply it via
+   `config.local.js` (local) or ⚙ settings (any browser).
 2. Replace `resume.html` with your real resume (Chinese version matters!).
 3. Test on both phones **over cellular** (not just Wi-Fi): candidate opens site →
    start → recruiter scans QR → speak a sentence both directions.

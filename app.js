@@ -35,13 +35,45 @@ const LS_KEY = "jft_config";
 function getConfig() {
   let overrides = {};
   try { overrides = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (e) {}
-  return Object.assign({}, CONFIG, overrides);
+  const local = (typeof CONFIG_LOCAL !== "undefined") ? CONFIG_LOCAL : {};
+  return Object.assign({}, CONFIG, local, overrides);
 }
 function saveOverrides(patch) {
   let overrides = {};
   try { overrides = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (e) {}
   Object.assign(overrides, patch);
   localStorage.setItem(LS_KEY, JSON.stringify(overrides));
+}
+
+/* Chat-completions helper: prefer the same-origin relay (serve.mjs / Cloudflare
+ * worker) so the API key stays server-side and never reaches the browser.
+ * Falls back to a direct gateway call (Authorization: Bearer cfg.API_KEY) when
+ * no relay answers — e.g. plain GitHub Pages, where the key must be pasted in
+ * the lobby's API settings (stored only in that browser's localStorage). */
+async function chatFetch(cfg, payload) {
+  const noKeyErr = new Error((typeof state !== "undefined" && state.side === "guest")
+    ? "请先点击 ⚙ 设置，粘贴 API Key（仅保存在本机浏览器）"
+    : "No API key — open ⚙ API settings and paste your DashScope key (stored only in this browser).");
+  const direct = async () => {
+    if (!cfg.API_KEY) throw noKeyErr;
+    return fetch(`https://${cfg.WORKSPACE_ID}.${cfg.REGION_HOST}/compatible-mode/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + cfg.API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+  };
+  try {
+    const resp = await fetch("/api/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (resp.status === 404) return direct(); // static host — no relay
+    return resp;
+  } catch (e) {
+    if (e instanceof TypeError) return direct(); // no relay / network error
+    throw e;
+  }
 }
 
 /* ============================================================
@@ -204,15 +236,14 @@ class WebRTCSession {
     this.bindChannel(pc.createDataChannel("oai-events"));
     pc.ontrack = ({ track }) => {
       if (track.kind !== "audio") return;
-      if (!this.audioEl) {
-        this.audioEl = document.createElement("audio");
-        this.audioEl.autoplay = true;
-        this.audioEl.style.display = "none";
-        document.body.appendChild(this.audioEl);
-      }
-      const stream = new MediaStream([track]);
-      this.audioEl.srcObject = stream;
-      this.audioEl.play().catch(() => {});
+      const a = this.ensureAudioEl();
+      if (a.src) { a.removeAttribute("src"); a.load(); } // clear the unlock beep
+      a.srcObject = new MediaStream([track]);
+      a.play().catch((e) => {
+        this.opts.onError(this.opts.sourceLang === "zh"
+          ? "音频播放被浏览器阻止，请再点一下屏幕后重试"
+          : "Audio playback blocked — tap the screen once and try again (" + (e.message || e.name) + ")");
+      });
     };
     pc.onconnectionstatechange = () => {
       const s = pc.connectionState;
@@ -232,7 +263,8 @@ class WebRTCSession {
       const resp = await fetch(this.signalingUrl(), {
         method: "POST",
         headers: { "Content-Type": "application/sdp" },
-        body: pc.localDescription.sdp
+        body: pc.localDescription.sdp,
+        signal: AbortSignal.timeout(20000) // never hang on "Connecting…"
       });
       if (!resp.ok) {
         const detail = (await resp.text()).slice(0, 200);
@@ -241,24 +273,38 @@ class WebRTCSession {
       const answer = (await resp.text()).trim().replace(/\r?\n/g, "\r\n") + "\r\n";
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
       this.state = "waiting-model";
+      // Watchdog: if the peer connection never actually opens (relay accepted
+      // the SDP but the gateway is unreachable/over quota), fail fast into
+      // turns mode instead of sitting on "Connecting…" forever.
+      setTimeout(() => {
+        if (this.destroyed || this.state !== "waiting-model") return;
+        this.state = "idle";
+        this.destroyed = true;
+        this.teardown();
+        this.opts.onError("Realtime connection timed out");
+        this.maybeFallback();
+      }, 25000);
     } catch (e) {
       this.state = "idle";
       this.destroyed = true; // require fresh session on next press
       this.teardown();
       const msg = String(e.message || e);
       this.opts.onError(msg);
-      // Auto-fallback: on a plain static host (GitHub Pages) there is no
-      // same-origin signaling relay — switch to robust turns mode once.
-      if (/信令交换失败/.test(msg) && !this.cfg.SIGNALING_URL && !this._fellBack) {
-        this._fellBack = true;
-        saveOverrides({ MODE: "turns" });
-        toast(this.opts.sourceLang === "zh"
-          ? "未检测到信令中继，已自动切换到免部署的 turns 模式…"
-          : "No signaling relay found — switching to zero-setup turns mode…");
-        setTimeout(() => location.reload(), 1600);
-      }
+      // Auto-fallback: any live-mode failure on a plain static host (or an
+      // unresponsive relay) — switch to robust turns mode once.
+      this.maybeFallback();
       throw e; // let the caller know the connection is not usable
     }
+  }
+
+  maybeFallback() {
+    if (this.cfg.SIGNALING_URL || this._fellBack) return;
+    this._fellBack = true;
+    saveOverrides({ MODE: "turns" });
+    toast(this.opts.sourceLang === "zh"
+      ? "实时连接不可用，已自动切换到免部署的 turns 模式…"
+      : "Live connection unavailable — switching to robust turns mode…");
+    setTimeout(() => location.reload(), 1600);
   }
 
   scheduleReconnect() {
@@ -275,6 +321,32 @@ class WebRTCSession {
       const h = () => { if (this.pc.iceGatheringState === "complete") { clearTimeout(to); this.pc.removeEventListener("icegatheringstatechange", h); resolve(); } };
       this.pc.addEventListener("icegatheringstatechange", h);
     });
+  }
+
+  ensureAudioEl() {
+    if (!this.audioEl) {
+      this.audioEl = document.createElement("audio");
+      this.audioEl.autoplay = true;
+      this.audioEl.setAttribute("playsinline", "");
+      this.audioEl.style.display = "none";
+      document.body.appendChild(this.audioEl);
+    }
+    return this.audioEl;
+  }
+
+  /* Unlock media playback inside a trusted user gesture (iOS Safari blocks
+   * any play() that isn't descended from one). Call from pointerdown. */
+  unlockAudio() {
+    try {
+      const a = this.ensureAudioEl();
+      if (a.dataset.unlocked) return;
+      a.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA=";
+      a.play().then(() => {
+        a.pause();
+        if (!a.srcObject) { a.removeAttribute("src"); a.load(); }
+        a.dataset.unlocked = "1";
+      }).catch(() => {});
+    } catch (e) {}
   }
 
   bindChannel(channel) {
@@ -386,6 +458,12 @@ class WebRTCSession {
 
   async startCapture() {
     if (this.trackAttached) return true;
+    // connect() resolves at "waiting-model"; the model confirms async with
+    // session.updated. Wait for it instead of failing the first press.
+    const t0 = Date.now();
+    while (this.state !== "ready" && !this.destroyed && Date.now() - t0 < 20000) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
     if (!this.pc || this.pc.connectionState !== "connected" || this.state !== "ready" || !this.sender) {
       this.opts.onError(this.opts.sourceLang === "zh"
         ? "连接尚未就绪，请稍候再试。"
@@ -541,12 +619,8 @@ class TurnSession {
     this.seg = null;
   }
 
-  apiUrl() {
-    return `https://${this.cfg.WORKSPACE_ID}.${this.cfg.REGION_HOST}/compatible-mode/v1/chat/completions`;
-  }
-  authHeaders() {
-    return { "Authorization": "Bearer " + this.cfg.API_KEY, "Content-Type": "application/json" };
-  }
+  apiUrl() { /* legacy — kept for reference; use chatFetch() */ return null; }
+  authHeaders() { return null; }
 
   async *sse(resp) {
     const reader = resp.body.getReader();
@@ -580,7 +654,7 @@ class TurnSession {
       stream_options: { include_usage: true }
     };
     try {
-      const resp = await fetch(this.apiUrl(), { method: "POST", headers: this.authHeaders(), body: JSON.stringify(payload) });
+      const resp = await chatFetch(this.cfg, payload);
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       let text = "";
       for await (const data of this.sse(resp)) {
@@ -616,7 +690,7 @@ class TurnSession {
       enable_thinking: false
     };
     try {
-      const resp = await fetch(this.apiUrl(), { method: "POST", headers: this.authHeaders(), body: JSON.stringify(payload) });
+      const resp = await chatFetch(this.cfg, payload);
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       let text = "";
       for await (const data of this.sse(resp)) {
@@ -1090,6 +1164,7 @@ function setupTalkButton(btn, hint, srcLang, dstLang) {
 
     const down = async (e) => {
       e.preventDefault();
+      session.unlockAudio(); // trusted gesture — unlock <audio> for translated speech
       session.destroyed = false; // allow reconnect attempts on a new press
       const ok = await session.connect().then(() => session.startCapture()).catch(() => false);
       if (ok) { btn.classList.add("pressed"); hint.textContent = t.release; statusLive("● " + (srcLang === "zh" ? "正在聆听…" : "Listening…")); }
@@ -1250,17 +1325,13 @@ async function fetchSummary(transcriptText) {
   const sys = isHost
     ? "You are an assistant helping a candidate review a job-fair conversation. Given the bilingual transcript (candidate spoke English, recruiter spoke Chinese), produce: (1) what the recruiter asked/said, (2) positions and topics discussed, (3) candidate's strong points that landed, (4) follow-up action items. Be concise, use bullet points, bilingual headings OK."
     : "请根据以下中英双语对话记录，为招聘方生成简短总结：讨论了哪些话题、应聘者的优势、后续安排。用要点列出。";
-  const resp = await fetch(`https://${cfg.WORKSPACE_ID}.${cfg.REGION_HOST}/compatible-mode/v1/chat/completions`, {
-    method: "POST",
-    headers: { "Authorization": "Bearer " + cfg.API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: cfg.SUMMARY_MODEL,
-      messages: [
-        { role: "system", content: sys },
-        { role: "user", content: "Transcript:\n" + transcriptText }
-      ],
-      max_tokens: 800
-    })
+  const resp = await chatFetch(cfg, {
+    model: cfg.SUMMARY_MODEL,
+    messages: [
+      { role: "system", content: sys },
+      { role: "user", content: "Transcript:\n" + transcriptText }
+    ],
+    max_tokens: 800
   });
   if (!resp.ok) throw new Error("HTTP " + resp.status);
   const data = await resp.json();

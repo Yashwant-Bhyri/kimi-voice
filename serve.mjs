@@ -6,18 +6,22 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/* Defaults come from config.js so `npm run dev` works with zero env setup.
- * (The key is already public in the client bundle; env vars can still override.) */
-let CFG = { API_KEY: "", WORKSPACE_ID: "ws-cbbjgfmuoxyif3sm", REGION_HOST: "cn-beijing.maas.aliyuncs.com" };
-try {
-  const src = await readFile(new URL("./config.js", import.meta.url), "utf-8");
-  const pick = (k, d) => { const m = src.match(new RegExp(k + '\\s*:\\s*"([^"]+)"')); return m ? m[1] : d; };
-  CFG = {
-    API_KEY: pick("API_KEY", ""),
-    WORKSPACE_ID: pick("WORKSPACE_ID", CFG.WORKSPACE_ID),
-    REGION_HOST: pick("REGION_HOST", CFG.REGION_HOST)
-  };
-} catch { /* config.js unreadable — env vars only */ }
+/* Key resolution (highest priority first):
+ *   1. env vars (DASHSCOPE_API_KEY / DASHSCOPE_WORKSPACE / DASHSCOPE_REGION_HOST)
+ *   2. config.local.js  (gitignored — local secrets)
+ *   3. config.js        (committed; keep API_KEY empty there)
+ * The browser never sees the key: it calls same-origin /api/* and this
+ * process attaches the Authorization header on the way out. */
+const CFG = { API_KEY: "", WORKSPACE_ID: "ws-cbbjgfmuoxyif3sm", REGION_HOST: "cn-beijing.maas.aliyuncs.com" };
+for (const file of ["./config.local.js", "./config.js"]) {
+  try {
+    const src = await readFile(new URL(file, import.meta.url), "utf-8");
+    const pick = (k, d) => { const m = src.match(new RegExp(k + '\\s*:\\s*"([^"]+)"')); return m && m[1] ? m[1] : d; };
+    CFG.API_KEY = pick("API_KEY", CFG.API_KEY);
+    CFG.WORKSPACE_ID = pick("WORKSPACE_ID", CFG.WORKSPACE_ID);
+    CFG.REGION_HOST = pick("REGION_HOST", CFG.REGION_HOST);
+  } catch { /* file missing — keep going */ }
+}
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
 const args = process.argv.slice(2);
@@ -74,10 +78,48 @@ async function handleSignaling(req, res, url) {
   }
 }
 
+/* Chat-completions proxy for turns mode + post-call summary.
+ * The browser posts a plain JSON body here; we attach the key and stream the
+ * gateway's SSE response straight back. Key never leaves this process. */
+async function handleChat(req, res) {
+  if (!DASHSCOPE_API_KEY) {
+    res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("DASHSCOPE_API_KEY not configured — cannot proxy chat.");
+    return;
+  }
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  try {
+    const upstream = await fetch(
+      `https://${WORKSPACE}.${REGION_HOST}/compatible-mode/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${DASHSCOPE_API_KEY}`, "Content-Type": "application/json" },
+        body: Buffer.concat(chunks)
+      });
+    res.writeHead(upstream.status, {
+      "Content-Type": upstream.headers.get("content-type") || "application/json",
+      "Cache-Control": "no-store"
+    });
+    // stream SSE through without buffering
+    const reader = upstream.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(value)) await new Promise((r) => res.once("drain", r));
+    }
+    res.end();
+  } catch (e) {
+    res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Upstream chat failed: " + e.message);
+  }
+}
+
 http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://x");
     if (url.pathname === "/api/realtime/sdp") return await handleSignaling(req, res, url);
+    if (url.pathname === "/api/chat/completions") return await handleChat(req, res);
     let path = decodeURIComponent(url.pathname);
     if (path === "/") path = "/index.html";
     const file = normalize(join(ROOT, path));

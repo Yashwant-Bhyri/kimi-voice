@@ -1,11 +1,13 @@
 /* ============================================================
  * JobFair Translator — Cloudflare Worker relay
  *
- * Two routes:
- *   POST (any path)           → WebRTC SDP exchange relay: injects the
+ * Three routes:
+ *   POST /api/realtime/sdp    → WebRTC SDP exchange relay: injects the
  *                               DashScope Authorization header and returns
  *                               the Answer SDP. Used by MODE "webrtc".
- *   WebSocket upgrade         → Realtime WebSocket relay (legacy MODE "live"):
+ *   POST /api/chat/completions→ Chat-completions proxy (turns mode + summary):
+ *                               attaches the key server-side, streams SSE back.
+ *   WebSocket upgrade (any)   → Realtime WebSocket relay (legacy MODE "live"):
  *                               injects Authorization, relays messages both ways.
  *
  * Setup:
@@ -59,6 +61,21 @@ export default {
       wsUp.addEventListener("close", () => { try { server.close(); } catch (_) {} });
       server.addEventListener("close", () => { try { wsUp.close(); } catch (_) {} });
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    /* ---- chat-completions proxy (turns mode + post-call summary) ---- */
+    const pathname = new URL(request.url).pathname;
+    if (request.method === "POST" && pathname === "/api/chat/completions") {
+      const upstream = await fetch(`${base}/compatible-mode/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: request.body
+      });
+      const resp = new Response(upstream.body, {
+        status: upstream.status,
+        headers: { ...CORS, "Content-Type": upstream.headers.get("content-type") || "application/json", "Cache-Control": "no-store" }
+      });
+      return resp;
     }
 
     /* ---- SDP relay (webrtc mode) ---- */

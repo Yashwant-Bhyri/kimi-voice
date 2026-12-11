@@ -10,10 +10,15 @@ const CONFIG = {
   WORKSPACE_ID: "ws-cbbjgfmuoxyif3sm",
   REGION_HOST: "cn-beijing.maas.aliyuncs.com", // use "ap-southeast-1.maas.aliyuncs.com" for Singapore keys
 
-  // Your DashScope API key. NOTE: on a static site this key is visible to
-  // anyone who views the page source. This is a TEST key — rotate it after
-  // the job fair. For production, put a small proxy in front (see README).
-  API_KEY: "sk-ws-H.XRHHIPD.L4U9.MEUCIQDzZsH_JJS7jHR5wyer1OgG1jMoP6k0EYF_vnIgWJxDZwIgP3NRfJExiKUMWt6aXiH-UkA0Us5K3hxA07at0Va8PJo",
+  // Your DashScope API key. LEAVE THIS EMPTY in the shared/committed copy.
+  // Three ways to supply the key (in priority order):
+  //   1. Lobby → ⚙ API settings (saved only in THIS browser's localStorage).
+  //   2. config.local.js next to this file — local-only secrets, gitignored,
+  //      picked up by both the browser and the local relay (serve.mjs).
+  //   3. A deployed relay (serve.mjs / Cloudflare worker.js) that holds the key
+  //      server-side — then nobody's browser ever sees it.
+  // Anything typed here IS visible to anyone who views the page source.
+  API_KEY: "",
 
   /* --- Models --- */
   LIVE_MODEL: "qwen3.5-livetranslate-flash-realtime", // real-time interpretation

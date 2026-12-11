@@ -1,0 +1,9 @@
+# Local-only secrets — never commit your API key
+config.local.js
+
+# Dev/test artifacts
+node_modules/
+.wrangler/
+test-audio.wav
+*.log
+.DS_Store
