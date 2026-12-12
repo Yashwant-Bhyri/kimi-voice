@@ -247,6 +247,20 @@ function onBridgeMessage(m) {
     return;
   }
   if (m.kind === "text" && (m.text || m.srcText)) {
+    // Stock phrase from the other phone: speak it here (TTS queues in order),
+    // and still land it in the transcript.
+    if (m.text && m.text.indexOf("__say__") === 0) {
+      const spoken = m.text.slice(7);
+      speakText(spoken, m.from === "host" ? "zh" : "en");
+      const seg = { srcText: "", stash: "", transText: "", transStash: "",
+        finalSrc: m.srcText || "", finalTrans: spoken, live: false,
+        _who: m.from === "host" ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" } };
+      renderSegment(seg, "src");
+      renderSegment(seg, "trans");
+      recordTranscript(seg, "src");
+      recordTranscript(seg, "trans");
+      return;
+    }
     // remote turns keep THEIR direction labels: host EN→中文, guest 中文→EN
     const seg = { srcText: "", stash: "", transText: "", transStash: "",
       finalSrc: m.srcText || "", finalTrans: m.text || "", live: false,
@@ -318,7 +332,7 @@ class PCMPlayer {
     // clips or speeds up between chunks.
     const lateBy = this.ctx.currentTime - this.nextTime;
     if (lateBy > 0.35) this.nextTime = this.ctx.currentTime + 0.12;
-    else if (this.nextTime < this.ctx.currentTime + 0.04) this.nextTime = this.ctx.currentTime + 0.04;
+    else if (this.nextTime < this.ctx.currentTime + 0.08) this.nextTime = this.ctx.currentTime + 0.08; // small jitter buffer at chunk starts
     src.start(this.nextTime);
     this.nextTime += buf.duration;
   }
@@ -1625,18 +1639,22 @@ function buildPhrases(panel, phrases, speakLang) {
     const b = el("button", "phrase-btn");
     b.innerHTML = `${p.label ? `<div class="phrase-label">${esc(p.label)}</div>` : ""}<div class="phrase-main">${esc(text)}</div><div class="phrase-sub">${esc(sub)}</div>`;
     b.onclick = () => {
-      state.player.unlock();
-      speakText(text, speakLang); // queues after any phrase already playing — no crumple
-      // Push the phrase to the other phone's transcript (and ours) so the
-      // intro lands in the record even though it was spoken, not translated.
-      if (state.bridge && state.bridge.url) state.bridge.send("text", { srcText: p.en || "", text: p.zh || "" });
-      const seg = { srcText: "", stash: "", transText: "", transStash: "",
-        finalSrc: p.en || "", finalTrans: p.zh || "", live: false,
-        _who: state.side === "host" ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" } };
-      renderSegment(seg, "src");
-      renderSegment(seg, "trans");
-      recordTranscript(seg, "src");
-      recordTranscript(seg, "trans");
+      // The stock phrase must be HEARD on the other phone — SpeechSynthesis
+      // only runs on this device, so route it through the bridge: the far
+      // phone speaks it (queued, in order) and both transcripts record it.
+      if (state.bridge && state.bridge.url) {
+        state.bridge.send("text", { srcText: p.en || "", text: "__say__" + text });
+        const seg = { srcText: "", stash: "", transText: "", transStash: "",
+          finalSrc: p.en || "", finalTrans: text, live: false,
+          _who: state.side === "host" ? { src: "EN", trans: "中文" } : { src: "中文", trans: "EN" } };
+        renderSegment(seg, "src");
+        renderSegment(seg, "trans");
+        recordTranscript(seg, "src");
+        recordTranscript(seg, "trans");
+      } else {
+        state.player.unlock();
+        speakText(text, speakLang); // no bridge — local fallback only
+      }
     };
     panel.appendChild(b);
   });
